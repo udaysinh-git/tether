@@ -130,6 +130,7 @@ function tabCard() {
       <div class="live">
         <p class="head" data-rise><span class="dot live-dot"></span>${how}</p>
         <p class="what" data-rise>${detail}</p>
+        ${t.emulating ? `<p class="faint" data-rise>${esc(t.emulating)}, so the page may look different. It ends with the session.</p>` : ""}
       </div>
       <div class="row-actions">
         <button data-act="${t.paused ? "resume" : "pause"}" ${t.paused?.by === "agent" ? 'class="primary"' : ""}>${t.paused?.by === "agent" ? "Done" : t.paused ? "Resume" : "Pause"}</button>
@@ -158,6 +159,23 @@ function askRow() {
       </div>
       <div class="seg" role="radiogroup" aria-label="Ask first on ${esc(st.host)}">
         ${Object.entries(ASK_LABELS).map(([v, l]) => `<button role="radio" aria-checked="${st.siteAsk === v}" data-act="siteAsk" data-value="${v}" title="${esc(l)}">${v === "risky" ? "Risky" : v === "all" ? "All" : "Never"}</button>`).join("")}
+      </div>
+    </div>`;
+}
+
+const DIALOG_LABELS = { "": "Ask the agent", accept: "Always OK", dismiss: "Always Cancel" };
+function dialogRow() {
+  const t = st.tab;
+  if (!st.paired || !t?.shareable) return "";
+  const hint = { "": "A confirm or prompt box an agent's action opens waits for the agent to answer it. Alerts get OK.", accept: "Tether presses OK on confirm and prompt boxes during an agent's action.", dismiss: "Tether presses Cancel on confirm and prompt boxes during an agent's action." }[st.siteDialogs || ""];
+  return `
+    <div class="toggle-row ask-row">
+      <div class="grow">
+        <p>When this site asks</p>
+        <p class="faint">${hint}</p>
+      </div>
+      <div class="seg" role="radiogroup" aria-label="Answer dialogs on ${esc(st.host)}">
+        ${Object.entries(DIALOG_LABELS).map(([v, l]) => `<button role="radio" aria-checked="${(st.siteDialogs || "") === v}" data-act="siteDialogs" data-value="${v}" title="${esc(l)}">${v === "" ? "Agent" : v === "accept" ? "OK" : "Cancel"}</button>`).join("")}
       </div>
     </div>`;
 }
@@ -322,7 +340,7 @@ function render() {
   renderStatus();
   const err = st.conn === "denied" && st.connError ? `<p class="error" style="padding:0 4px">${esc(st.connError)}</p>` : "";
   patch(document.getElementById("top"), (st.paired ? tabCard() : pairCard()) + err + requestsSection());
-  patch(document.getElementById("rest"), othersSection() + askRow() + stylesSection() + scriptsSection() + watchersSection() + recordSection() + (st.paired ? pillRow() + bypassRow() : "") + footer());
+  patch(document.getElementById("rest"), othersSection() + askRow() + dialogRow() + stylesSection() + scriptsSection() + watchersSection() + recordSection() + (st.paired ? pillRow() + bypassRow() : "") + footer());
 }
 
 // ---------------------------------------------------------------- composer
@@ -482,6 +500,9 @@ app.addEventListener("click", async (e) => {
         break;
       case "siteAsk":
         await send({ type: "setSiteAsk", host: st.host, value: b.dataset.value });
+        break;
+      case "siteDialogs":
+        await send({ type: "setSiteDialogs", host: st.host, value: b.dataset.value });
         break;
       case "panel":
         // Both browsers only open their panel straight from a click, so no await before this.

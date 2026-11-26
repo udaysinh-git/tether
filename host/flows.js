@@ -13,8 +13,9 @@ import path from "node:path";
 import { SITES_DIR } from "./config.js";
 import { safe, eventsOf } from "./sites.js";
 import { resolveFiles, payload } from "./files.js";
+import { savePdfFrom } from "./pdf.js";
 
-export const STEP_KINDS = ["open", "click", "type", "select", "check", "press", "wait", "upload", "ask_user"];
+export const STEP_KINDS = ["open", "click", "type", "select", "check", "press", "wait", "upload", "pdf", "ask_user"];
 const TEXT_FIELDS = ["url", "selector", "name", "value", "text", "message", "key", "frame"];
 const HOLE = /\{\{\s*([\w-]+)\s*\}\}/g;
 
@@ -195,7 +196,7 @@ async function runStep(hub, handle, s, agent, leftMs) {
     case "open":
       return (await call("navigate", { url: s.url })).note;
     case "click":
-      return (await call("click", { ref: await locate(hub, handle, s) })).note;
+      return (await call("click", { ref: await locate(hub, handle, s), dialog: s.dialog })).note;
     case "type":
       return (await call("type", { ref: await locate(hub, handle, s), text: s.value, submit: s.submit })).note;
     case "select":
@@ -203,7 +204,9 @@ async function runStep(hub, handle, s, agent, leftMs) {
     case "check":
       return (await call("fill", { fields: [{ ref: await locate(hub, handle, s), value: s.value }] })).note;
     case "press":
-      return (await call("press", { key: s.key, ref: s.selector || s.name ? await locate(hub, handle, s) : undefined })).note;
+      return (await call("press", { key: s.key, ref: s.selector || s.name ? await locate(hub, handle, s) : undefined, dialog: s.dialog })).note;
+    case "pdf":
+      return savePdfFrom(hub, handle, { filename: s.value || undefined, title: hub.allTabs?.().find((t) => t.tab === handle)?.title });
     case "wait": {
       const timeout = (s.timeout_seconds ?? 15) * 1000;
       return (await hub.callTab(handle, "waitFor", { text: s.text, gone: s.gone, ms: s.ms, timeout }, timeout + (s.ms ?? 0) + 5000)).note;

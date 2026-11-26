@@ -11,10 +11,15 @@ import { saveMedia, formatMedia } from "./media.js";
 import { listWatchers, getWatcher, saveWatcher, runWatcher, deleteWatcher } from "./watchers.js";
 import { saveShots } from "./gallery.js";
 import { resolveFiles, payload, fileLine, kb, BYTES_CAP } from "./files.js";
+import { INLINE_ROWS, writeTable, formatTable } from "./tables.js";
+import { savePdfFrom } from "./pdf.js";
 import { ANNOTATIONS, annotationsFor, GROUPS, LOADERS, groupOf } from "./annotations.js";
 
 const tab = z.string().optional().describe('Tab handle from list_tabs, e.g. "chrome:812". Optional when only one tab is shared.');
 const ref = z.string().describe('Element ref from the latest snapshot, e.g. "e14".');
+
+const dialog = z.enum(["accept", "dismiss"]).optional().describe("Answer for a confirm box it opens.");
+const dialogText = z.string().optional().describe("Text for a prompt it opens.");
 
 const text = (s) => ({ content: [{ type: "text", text: typeof s === "string" ? s : JSON.stringify(s, null, 2) }] });
 
@@ -142,7 +147,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     async ({ url, browser, opener }) => {
       const b = opener ? hub.resolveTab(opener).browser : hub.pickBrowser(browser);
       hub.activity(agentName(), "open_tab", null, `opened ${short(url)}`);
-      const t = await hub.call(b, "openTab", { url, openerTabId: opener ? hub.resolveTab(opener).tabId : undefined }, 45000);
+      const t = await hub.call(b, "openTab", { url, agent: agentName(), openerTabId: opener ? hub.resolveTab(opener).tabId : undefined }, 45000);
       const handle = `${b.key}:${t.id}`;
       return text(`Opened ${handle}\n\n${await outline(handle, { full: true })}`);
     }
@@ -158,8 +163,8 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
   tool(
     "navigate",
     "Go to a URL in a shared tab, or go back, forward or reload.",
-    { tab, url: z.string().optional(), action: z.enum(["back", "forward", "reload"]).optional() },
-    (a) => act(a, "navigate", { url: a.url, action: a.action }, a.url ? `went to ${short(a.url)}` : a.action)
+    { tab, url: z.string().optional(), action: z.enum(["back", "forward", "reload"]).optional(), leave: z.boolean().optional().describe("Leave despite unsaved changes.") },
+    (a) => act(a, "navigate", { url: a.url, action: a.action, leave: a.leave }, a.url ? `went to ${short(a.url)}` : a.action)
   );
 
   tool(
@@ -181,7 +186,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     async (a) => text((await hub.callTab(a.tab, "readText", { ref: a.ref, maxChars: a.maxChars ?? 20000 })).text)
   );
 
-  tool("click", "Click an element. If it looks like it buys, pays, sends, posts or deletes, the user is asked to allow it on the page first and the call waits (up to two minutes); if they decline, the call fails and you should not retry.", { tab, ref, double: z.boolean().optional() }, (a) => act(a, "click", { ref: a.ref, double: a.double }, `clicked ${a.ref}`));
+  tool("click", "Click an element. If it looks like it buys, pays, sends, posts or deletes, the user is asked to allow it on the page first and the call waits (up to two minutes); if they decline, the call fails and you should not retry.", { tab, ref, double: z.boolean().optional(), dialog, dialog_text: dialogText }, (a) => act(a, "click", { ref: a.ref, double: a.double, dialog: a.dialog, dialogText: a.dialog_text }, `clicked ${a.ref}`));
 
   tool("hover", "Move the pointer over an element, e.g. to open a menu.", { tab, ref }, (a) => act(a, "hover", { ref: a.ref }, `hovered ${a.ref}`));
 
@@ -209,8 +214,8 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
   tool(
     "press_key",
     'Press a key, optionally on an element. Examples: "Enter", "Escape", "Tab", "ArrowDown", "Control+a".',
-    { tab, key: z.string(), ref: ref.optional() },
-    (a) => act(a, "press", { key: a.key, ref: a.ref }, `pressed ${a.key}`, ACT_MS, "press_key")
+    { tab, key: z.string(), ref: ref.optional(), dialog },
+    (a) => act(a, "press", { key: a.key, ref: a.ref, dialog: a.dialog }, `pressed ${a.key}`, ACT_MS, "press_key")
   );
 
   tool(
@@ -249,7 +254,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
 
   tool(
     "click_at",
-    "Click a point on the page by its position in the latest screenshot, for things the outline can't name: canvas apps (design tools, spreadsheet grids, maps, games), custom-drawn controls, a spot inside a chart. Take a screenshot with max_side=1280 first; x and y are pixels in that image. With to_x and to_y it presses at x, y, drags there and releases. Use click with a ref whenever the element is in the outline. Like click, a point on a button that buys, sends or deletes waits for the user to allow it.",
+    "Click a point by its position in the latest screenshot, for what the outline can't name: canvas apps, maps, games, custom controls. Take a screenshot with max_side=1280 first; x and y are pixels in that image. With to_x and to_y it drags. Prefer click with a ref. Risky points wait for the user like click.",
     { tab, x: z.number(), y: z.number(), double: z.boolean().optional(), to_x: z.number().optional().describe("Drag to this x instead of clicking."), to_y: z.number().optional() },
     async (a) => {
       const { handle } = hub.resolveTab(a.tab);
@@ -285,12 +290,12 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
 
   tool(
     "upload_file",
-    `Upload files from this computer with no file dialog. Point ref at what the user would use: an Upload or Attach button, a drop area, a chat box that takes pasted images, or a file input. If the button opens a menu ("From computer"), call again on the menu item. Without ref it only lists the files paths match. Unless bypass mode is on or the site is allowed, the user is asked first; don't retry a declined upload.`,
+    `Upload files from this computer with no file dialog. Point ref at what the user would use: an Upload button, a drop area, a chat box, a file input. If it opens a menu ("From computer"), call again on the item. Without ref it lists what paths match. The user is asked first unless bypass is on or the site is allowed; don't retry a declined upload.`,
     {
       tab,
-      ref: ref.optional().describe("Element to upload through: a button, drop area, text box or file input. Leave out to only list what paths match."),
-      paths: z.array(z.string()).min(1).describe("Absolute paths; ~, %VAR% and $VAR work, as do a wildcard in the name, a folder, or download:<id> from list_downloads. A wrong path returns similar files."),
-      via: z.enum(["input", "picker", "drop", "paste"]).optional().describe("Force one way of delivering, when the automatic choice was wrong."),
+      ref: ref.optional(),
+      paths: z.array(z.string()).min(1).describe("Absolute paths; ~, %VAR%, $VAR, a wildcard in the name, a folder, or download:<id>."),
+      via: z.enum(["input", "picker", "drop", "paste"]).optional().describe("Force one way, if the automatic one was wrong."),
     },
     async (a) => {
       const resolved = a.tab || a.ref ? hub.resolveTab(a.tab) : null;
@@ -328,6 +333,66 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
       const { browser } = hub.resolveTab(a.tab);
       if (!atLeast(browser, "0.6.0")) throw new Error(`The Tether extension in this browser is ${browser.version || "older than 0.6.0"} and can't drag yet; update it. Until then, click_at with to_x and to_y drags between two points.`);
       return act(a, "drag", { from: a.from, to: a.to, position: a.position }, "dragged an element", ACT_MS, "drag");
+    }
+  );
+
+  const needs070 = (a, what) => {
+    const { browser } = hub.resolveTab(a.tab);
+    if (!atLeast(browser, "0.7.0")) throw new Error(`The Tether extension in this browser is ${browser.version || "older than 0.7.0"} and can't ${what} yet; ask the user to update it.`);
+  };
+
+  tool(
+    "extract_table",
+    "Read a table or a list of similar items (orders, results) as rows. Without ref it lists them.",
+    { tab, ref: ref.optional(), format: z.enum(["markdown", "csv", "json"]).optional(), scroll_to_end: z.boolean().optional().describe("Load every row first."), max_rows: z.number().int().optional() },
+    async (a) => {
+      needs070(a, "extract tables");
+      const { handle } = hub.resolveTab(a.tab);
+      if (a.scroll_to_end) hub.activity(agentName(), "extract_table", handle, "is reading a list");
+      const r = await hub.callTab(handle, "tables", { ref: a.ref, scrollToEnd: a.scroll_to_end, maxRows: a.max_rows ?? 5000 }, a.scroll_to_end ? 240000 : 45000);
+      if (!a.ref) {
+        if (!r.found?.length) return text("No tables or lists of similar items on this page. read_text gets its text.");
+        return text(`Found on the page (pass a ref to read one):\n${r.found.map((f) => `  ${f.ref} ${f.kind}${f.name ? ` “${f.name}”` : ""}: ${f.rows} row${f.rows === 1 ? "" : "s"}; ${f.columns.join(", ")}`).join("\n")}`);
+      }
+      const what = `${r.kind}${r.name ? ` “${r.name}”` : ""}: ${r.rows.length} row${r.rows.length === 1 ? "" : "s"}${r.total > r.rows.length ? ` of ${r.total}` : ""}${r.scrolled ? ", after scrolling to the end" : ""}`;
+      if (r.rows.length > INLINE_ROWS) {
+        const file = writeTable({ columns: r.columns, rows: r.rows, host: hostOf(r.url), name: r.name || r.kind, format: a.format === "markdown" ? "csv" : a.format || "csv" });
+        return text(`${what}. Too many to show here, so they are in\n${file}\n\nThe first 10:\n${formatTable(r.columns, r.rows.slice(0, 10), "markdown")}`);
+      }
+      return text(`${what}\n\n${formatTable(r.columns, r.rows, a.format || "markdown")}`);
+    }
+  );
+
+  tool(
+    "emulate",
+    "Make a shared tab act like a phone or tablet, a slow or offline network, dark mode or another location, to test a site. Chrome and Edge with Real input only. Lasts until reset: true or the end of the session. Screenshots and click_at work at the emulated size. Time zone and language can't be changed from an extension.",
+    {
+      tab,
+      device: z.enum(["iPhone 15", "Pixel 8", "iPad", "laptop"]).optional().describe("Sets size, pixel ratio, touch and user agent."),
+      width: z.number().int().optional(),
+      height: z.number().int().optional(),
+      scale: z.number().optional().describe("Device pixel ratio."),
+      mobile: z.boolean().optional(),
+      touch: z.boolean().optional(),
+      user_agent: z.string().optional(),
+      network: z.union([z.enum(["offline", "slow-3g", "fast-3g", "4g", "none"]), z.object({ latency: z.number().describe("ms"), down_kbps: z.number().optional(), up_kbps: z.number().optional() })]).optional(),
+      location: z.object({ lat: z.number(), lon: z.number() }).optional(),
+      dark: z.boolean().optional().describe("prefers-color-scheme dark (false: light)."),
+      reset: z.boolean().optional().describe("Undo everything."),
+    },
+    (a) => {
+      needs070(a, "emulate devices");
+      return act(a, "emulate", { device: a.device, width: a.width, height: a.height, scale: a.scale, mobile: a.mobile, touch: a.touch, userAgent: a.user_agent, network: a.network, location: a.location, dark: a.dark, reset: a.reset }, a.reset ? "stopped emulating" : `is emulating ${a.device || a.network || "a device"}`, ACT_MS, "emulate");
+    }
+  );
+
+  tool(
+    "answer_dialog",
+    "Answer the confirm, prompt or alert box left open on the page. accept true is OK.",
+    { tab, accept: z.boolean(), text: z.string().optional().describe("For a prompt.") },
+    (a) => {
+      needs070(a, "answer dialogs");
+      return act(a, "answerDialog", { accept: a.accept, text: a.text }, "answered a dialog", ACT_MS, "answer_dialog");
     }
   );
 
@@ -405,6 +470,19 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
   );
 
   tool(
+    "save_pdf",
+    "Save the page as a PDF in the Downloads folder: a receipt, invoice, statement or article. Chrome and Edge print it with selectable text. Firefox can only open its Save as PDF dialog, which the user answers; as_image skips the dialog by putting screenshots of the page into the PDF (text not selectable). Returns the path, so it can go straight into upload_file.",
+    { tab, filename: z.string().optional().describe("Defaults to the page title."), landscape: z.boolean().optional(), background: z.boolean().optional().describe("Print background colours and images. Default true."), page_ranges: z.string().optional().describe('Chrome only, e.g. "1-3, 5".'), as_image: z.boolean().optional() },
+    async (a) => {
+      needs070(a, "save PDFs");
+      const { handle } = hub.resolveTab(a.tab);
+      const title = hub.allTabs().find((t) => t.tab === handle)?.title;
+      hub.activity(agentName(), "save_pdf", handle, "is saving the page as a PDF");
+      return text(await savePdfFrom(hub, handle, { filename: a.filename, landscape: a.landscape, background: a.background, pageRanges: a.page_ranges, asImage: a.as_image, title }));
+    }
+  );
+
+  tool(
     "video_frame",
     "Get the current frame of a video on a shared tab as an image. Falls back to a cropped screenshot when the site doesn't allow reading the video.",
     { tab, ref: ref.describe("The video's ref from list_media or snapshot.") },
@@ -455,7 +533,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
 
   tool(
     "wait_for_user",
-    "Hand a shared tab to the user and wait for them. With message, the page shows it with a Done button and brings the tab to the front: use it for CAPTCHAs, 2FA codes, logins, payment confirmation or any choice that is theirs. Without message, it waits for the user to resume a tab they paused (actions on a paused tab fail with a note saying so). Returns when they press Done or Resume, or after the timeout.",
+    "Hand a tab to the user and wait. With message, the page shows it with a Done button: use it for CAPTCHAs, 2FA codes, logins, payments or any choice that is theirs. Without message, it waits for the user to resume a tab they paused. Returns when they press Done or Resume, or at the timeout.",
     { tab, message: z.string().optional().describe("What the user should do, in one or two sentences."), timeout_seconds: z.number().int().optional().describe("Default 300, at most 900.") },
     async (a) => {
       const secs = Math.min(Math.max(a.timeout_seconds ?? 300, 5), 900);
@@ -782,7 +860,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
   // ---- flows
 
   const step = z.object({
-    do: z.enum(STEP_KINDS).describe("open a URL, click, type into a field, select an option, check a box, press a key, wait for text, upload files through an element, or ask_user to do a step themselves."),
+    do: z.enum(STEP_KINDS).describe("open a URL, click, type into a field, select an option, check a box, press a key, wait for text, upload files through an element, save the page as a PDF (value is the file name), or ask_user to do a step themselves."),
     url: z.string().optional().describe("For open."),
     selector: z.string().optional().describe("CSS selector of the element, as in site_map and site_sessions."),
     role: z.string().optional().describe("The element's role in the outline, e.g. button, link, textbox."),
@@ -791,6 +869,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     frame: z.string().optional().describe("For an element inside an embedded frame from another site: part of that frame's address, e.g. \"pay.example.com\". Without it the page is searched first, then every frame."),
     value: z.union([z.string(), z.boolean()]).optional().describe("Text to type, option to select, true/false for check, or for upload the file path (usually an input like {{file}}; ~, wildcards and folders work as in upload_file)."),
     submit: z.boolean().optional().describe("For type: press Enter afterwards."),
+    dialog: z.enum(["accept", "dismiss"]).optional().describe("For click and press: how to answer a confirm box the step opens."),
     key: z.string().optional().describe('For press, e.g. "Enter".'),
     text: z.string().optional().describe("For wait: text that must appear."),
     gone: z.boolean().optional().describe("For wait: wait for the text to disappear instead."),

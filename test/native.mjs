@@ -51,7 +51,7 @@ const health = async () => (await fetch(`http://127.0.0.1:${PORT}/health`)).json
 // The build as it ships.
 const ext = path.join(root, "dist", "chrome");
 const manifest = JSON.parse(fs.readFileSync(path.join(ext, "manifest.json"), "utf8"));
-ok(manifest.permissions.includes("nativeMessaging") && !manifest.optional_permissions, "the Chromium build has the bridge permission from install, so the browser never has to ask for it later");
+ok(manifest.permissions.includes("nativeMessaging") && !(manifest.optional_permissions || []).includes("nativeMessaging"), "the Chromium build has the bridge permission from install, so the browser never has to ask for it later");
 
 // Nothing registered when the browser starts.
 unregister();

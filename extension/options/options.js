@@ -61,6 +61,14 @@ async function load() {
   $("showCursor").setAttribute("aria-checked", String(showCursor !== false));
   $("standby").setAttribute("aria-checked", String(standby !== false));
   $("askWindow").setAttribute("aria-checked", String(askWindow !== false));
+  {
+    const { groupTabs } = await api.storage.local.get("groupTabs");
+    $("groupTabs").setAttribute("aria-checked", String(groupTabs !== false));
+    const named = await api.permissions.contains({ permissions: ["tabGroups"] }).catch(() => false);
+    $("groupsNote").innerHTML = named
+      ? "Tabs an agent opens go in a tab group named after it, in a colour of its own."
+      : 'Tabs an agent opens go in a tab group of their own. <a href="#" id="nameGroups">Name groups after the agent</a> (the browser asks you to allow Tether to manage tab groups).';
+  }
   $("key").value = key;
   $("port").value = st.port;
 
@@ -162,6 +170,16 @@ document.addEventListener("click", async (e) => {
   if (t.id === "askWindow") return send({ type: "setSettings", askWindow: flip(t) });
   if (t.id === "showCursor") return api.storage.local.set({ showCursor: flip(t) });
   if (t.id === "askRisky") return api.storage.local.set({ askRisky: flip(t) });
+  if (t.id === "groupTabs") return api.storage.local.set({ groupTabs: flip(t) });
+  if (t.id === "nameGroups") {
+    e.preventDefault();
+    if (await api.permissions.request({ permissions: ["tabGroups"] })) {
+      const r = await send({ type: "tabGroupsGranted" });
+      if (r?.reload) $("groupsNote").textContent = "Tether is restarting to start naming groups. Agents reconnect by themselves.";
+      else load();
+    }
+    return;
+  }
   if (t.id === "sounds") return api.storage.local.set({ sounds: flip(t) });
   if (t.id === "showPill") return api.storage.local.set({ showPill: flip(t) });
   if (t.id === "recValues") return send({ type: "setRecordValues", on: flip(t) });

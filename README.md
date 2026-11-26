@@ -231,9 +231,30 @@ In Chrome, files of up to 50 MB at a time travel from the host to the extension.
 
 `drag` moves one element onto another: a card to another column, an item up or down a list (`position` before or after), a file into a folder. It handles HTML5 drag and drop and the drag libraries that wait for a short hold before a drag starts. Items marked draggable get their own lines in the outline, and a target with no ref, like a board column, can be named by its visible text. A drop onto something labelled delete or trash waits for your Allow.
 
+### Pop-up dialogs
+
+Every alert, confirm box, prompt and "Leave site?" box that an agent's action opens is reported in that action's result, and none of them leaves the agent stuck.
+
+- Alerts get OK.
+- In Chrome and Edge, a confirm box or prompt stays open and the agent answers it with `answer_dialog` (OK or Cancel, and text for a prompt). While it is open, other calls on the tab say so instead of waiting.
+- In Firefox, and in Chromium with Real input off, the page needs its answer at once, so Tether answers Cancel during the action and tells the agent. The agent repeats the action with `dialog: "accept"` (and `dialog_text` for a prompt) to answer OK.
+- A confirm box that reads as deleting, paying or sending isn't accepted on the agent's word, unless you allowed the click that opened it, bypass mode is on, or the site is set to never ask. Otherwise the agent asks you to answer it yourself.
+- Leaving a page with unsaved changes stays on the page and tells the agent; `navigate` with `leave: true` leaves anyway, in both browsers.
+- A dialog that opens while no agent action is running is yours, as before.
+
+**When this site asks** in the popup sets how a site's confirm boxes are answered during an agent's action: the agent decides (the default), always OK, or always Cancel.
+
+### Tables, PDFs and testing on a phone
+
+`extract_table` reads a table or a list of similar items (orders, search results, cards) as rows and columns. Without a ref it lists what it found on the page, each with its rows and column names. Real tables keep their headers, and cells spanning rows repeat their value. A list's columns come from the pieces most items share, named by the labels next to them ("Price") or their class names; links get a column of their own. `scroll_to_end` scrolls a list that loads more as you scroll until no new rows come. The result is Markdown, CSV or JSON, and anything over 200 rows is written to `~/.tether/tables/<site>/` instead.
+
+`save_pdf` saves the page as a PDF in your Downloads folder, so a receipt or statement can go straight into `upload_file` or a flow. Chrome and Edge print it with selectable text. Firefox can only open its own Save as PDF dialog, which you answer; with `as_image` Tether skips the dialog and builds the PDF from screenshots of the page, without a text layer.
+
+`emulate` (Chrome and Edge, Real input on) makes a tab act like an iPhone, a Pixel, an iPad or a size you give, with touch, a phone's user agent, a slow or offline network, dark mode or another location. Clicks become taps, and screenshots and `click_at` work at the emulated size. The popup shows what a tab is emulating, and it ends with `reset` or the session. Extensions can't change the time zone or language, and a site still asks you before it reads the emulated location.
+
 ### Tools that load when needed
 
-Tether has 58 tools, and an agent pays for every tool definition in its context whether it uses the tool or not. So an agent starts with the 22 it needs for most work: tabs and sessions, reading, acting, screenshots and `run_js`. The rest sit in five groups (devtools, media, watchers, customize, sites) that it loads with `load_tools` when a task calls for one. The starting list is under half the size of the full one.
+Tether has 62 tools, and an agent pays for every tool definition in its context whether it uses the tool or not. So an agent starts with the 25 it needs for most work: tabs and sessions, reading, acting, dialogs, tables, screenshots and `run_js`. The rest sit in six groups (devtools, media, watchers, customize, testing, sites) that it loads with `load_tools` when a task calls for one. The starting list is under half the size of the full one.
 
 You don't set anything up for this. The agent sees a one-line description of each group, and Tether tells it when one becomes relevant: a change request you send loads the customize tools, and the first look at a site with saved flows says so. Clients that don't refresh their tool list mid-session reach loaded tools through `call_tool`. To give an agent everything up front anyway, start it as `tether --tools all` or set `TETHER_TOOLS=all`.
 
@@ -361,6 +382,8 @@ Ask for something like "tell me when this drops below 2,000" or "when the result
 | `press_key`, `scroll`, `wait_for` | Keys and shortcuts, scrolling, waiting for text to appear or go |
 | `upload_file` | Upload files from disk through a file input, an upload button, a drop area or a chat box, with no file dialog; without a ref, list the files a path matches |
 | `drag` | Drag one element onto another: reorder a list, move a card to a column |
+| `answer_dialog` | Answer a confirm box, prompt or alert an action left open |
+| `extract_table` | A table or a list of similar items as Markdown, CSV or JSON; without a ref, what the page has |
 | `navigate`, `open_tab`, `close_tab` | Move around and manage tabs |
 | `screenshot`, `run_js` | An image of the tab; JavaScript in the page's own context |
 | `click_at` | Click or drag at a point in the latest screenshot, for canvas apps |
@@ -369,6 +392,8 @@ Ask for something like "tell me when this drops below 2,000" or "when the result
 | `network_requests`, `network_request`, `console_messages`, `cookies` | Network log with bodies, console output, cookies |
 | `list_media`, `save_media`, `video_frame` | Media and streams on the page, saved to disk; the current video frame |
 | `wait_for_download`, `download_file`, `list_downloads` | Files the site produces, with their paths |
+| `save_pdf` | The page as a PDF in Downloads |
+| `emulate` | A phone or tablet, a slow or offline network, dark mode, a location (Chrome and Edge) |
 | `get_requests`, `resolve_request` | Your change requests and picked elements; a reply in the popup |
 | `apply_css`, `clear_preview` | Preview CSS without saving |
 | `save_style`, `get_style`, `list_styles`, `delete_style` | Site styles as UserCSS |
@@ -379,14 +404,14 @@ Ask for something like "tell me when this drops below 2,000" or "when the result
 | `save_watcher`, `run_watcher`, `list_watchers`, `delete_watcher` | Scheduled checks that notify you |
 | `request_bypass` | Ask for access to every tab |
 
-Agents start with the tools from `list_tabs` down to `load_tools` in this table, plus `request_bypass`. The others load by group: devtools (network, console, cookies), media (media and downloads), customize (requests, styles, scripts), sites (recordings, notes, flows) and watchers.
+Agents start with the tools from `list_tabs` down to `load_tools` in this table, plus `request_bypass`. The others load by group: devtools (network, console, cookies), media (media, downloads and PDFs), customize (requests, styles, scripts), testing (`emulate`), sites (recordings, notes, flows) and watchers.
 
 ## Settings
 
 Tether's settings page (popup, then **Settings**) has:
 
 - Connection: pairing key and port (Chromium only, and only if you paste a key instead of using the bridge).
-- Agent sessions: let agents ask to start a session; ask before an agent opens its own window; ask before risky actions; show the agent's cursor; play sounds; show the status panel on pages.
+- Agent sessions: let agents ask to start a session; ask before an agent opens its own window; group the agent's tabs; ask before risky actions; show the agent's cursor; play sounds; show the status panel on pages.
 - Real input (Chromium): use the debugger for clicks, typing and network capture.
 - Recording: record what you type; sites recorded automatically.
 - Gallery: every style and script by site, with switches, Download, Publish and Delete.
@@ -415,6 +440,7 @@ The extension asks for broad permissions so pages can't stop the agent from doin
 | `nativeMessaging` | The bridge the browser starts to reach the host, which is why no key has to be pasted |
 | `tabs`, `webNavigation`, `storage`, `alarms` | Tracking shared tabs and reconnecting after the browser suspends the extension |
 | `sidePanel` (Chromium) | The side panel (Firefox uses its sidebar, which needs no permission) |
+| `tabGroups` (optional) | Naming the agent's tab group after it, in its own colour. Asked for only when you turn it on in settings |
 
 Security:
 
@@ -456,6 +482,7 @@ tether install-native [--chrome-id <id>]   # register the bridge again; --chrome
   requests/          change requests and their images
   watchers/          watcher definitions and last results
   media/<site>/      files saved with save_media
+  tables/<site>/     big tables from extract_table
   native/            the browser bridge's launcher and manifests
 ```
 
@@ -464,7 +491,7 @@ tether install-native [--chrome-id <id>]   # register the bridge again; --chrome
 ```
 host/        cli.js, shim.js (stdio bridge for agents), daemon.js (HTTP + WebSocket), hub.js,
              tools.js, annotations.js (title, MCP hints and group per tool), outline.js (what changed
-             between two outlines), flows.js, native.js and install-native.js (browser bridge),
+             between two outlines), flows.js, files.js (upload paths), tables.js, pdf.js, native.js and install-native.js (browser bridge),
              scripts.js (userscript and UserCSS files), sites.js (recordings), requests.js, media.js,
              watchers.js, gallery.js, setup.js (agent configs and skill links), doctor.js, config.js
 extension/   background.js, content.js (outline, actions, cursor, status panel, recorder, picker),
@@ -486,9 +513,9 @@ npm run sign:firefox    # signed unlisted .xpi (needs the AMO API key)
 npm run doctor
 ```
 
-The tests load the built extension into Playwright's Chromium, serve test pages, connect an MCP client through the stdio shim and drive every tool: sharing, the outline, forms, real clicks, network and console capture, sessions, bypass, pausing, cross-origin iframes, media, downloads, picked elements, requests, styles and scripts, recording and the site map, watchers, gallery screenshots, sharing that survives an extension reload, read-only tabs, Allow and Deny from the page, popup and side panel, the per-site ask setting, outline diffs, `click_at` and flows. `uploads.mjs` covers every kind of upload control and the question before an upload, three ways: by path through the debugger, with bytes through the debugger (`--bytes`), and in the page's world (`--fallback`). `drag.mjs` covers HTML5 drag and drop, a drag library with a delay, reordering and the question before a drop on Delete. `unit.mjs` checks what `tether setup` writes into each agent's config, and `tools.mjs` checks every tool's annotations and the loading of tool groups; neither needs a browser. `--fallback` repeats a suite without the debugger. `native.mjs` connects the shipped Chromium build through the bridge with no key.
+The tests load the built extension into Playwright's Chromium, serve test pages, connect an MCP client through the stdio shim and drive every tool: sharing, the outline, forms, real clicks, network and console capture, sessions, bypass, pausing, cross-origin iframes, media, downloads, picked elements, requests, styles and scripts, recording and the site map, watchers, gallery screenshots, sharing that survives an extension reload, read-only tabs, Allow and Deny from the page, popup and side panel, the per-site ask setting, outline diffs, `click_at` and flows. `uploads.mjs` covers every kind of upload control and the question before an upload, three ways: by path through the debugger, with bytes through the debugger (`--bytes`), and in the page's world (`--fallback`). `drag.mjs` covers HTML5 drag and drop, a drag library with a delay, reordering and the question before a drop on Delete. `pages.mjs` covers waits and reads across a navigation, dialogs (alert, confirm, prompt, a risky confirm, one that opens late, "Leave site?"), tables and lists, PDFs, emulation and tab groups. `unit.mjs` checks what `tether setup` writes into each agent's config, and `tools.mjs` checks every tool's annotations and the loading of tool groups; neither needs a browser. `--fallback` repeats a suite without the debugger. `native.mjs` connects the shipped Chromium build through the bridge with no key.
 
-`firefox.mjs` runs the Firefox build in a real Firefox, which Playwright can't do (its Firefox doesn't load extensions): Selenium downloads stock Firefox and geckodriver the first time, and the test drives the extension through its own pages and prompt windows. It covers what only Firefox does: connecting through the bridge, DOM-event clicks and typing, the webRequest network log with response bodies, console capture from the first moment of a page load, `run_js` and saved scripts through the user scripts API, styles, Allow and Deny, read-only and paused tabs, uploads (a 3 MB file through a caught file picker, which also checks that big messages cross the bridge in parts), drops and paste, downloads, recording, flows, `click_at`, and the window that asks before an agent starts a session. Set `TETHER_FIREFOX` to run it in Zen or another fork. Both bridge tests register the bridge under a name or browser of their own and remove it afterwards, so an installed Tether is left alone. `npx web-ext lint -s dist/firefox` checks the manifest.
+`firefox.mjs` runs the Firefox build in a real Firefox, which Playwright can't do (its Firefox doesn't load extensions): Selenium downloads stock Firefox and geckodriver the first time, and the test drives the extension through its own pages and prompt windows. It covers what only Firefox does: connecting through the bridge, DOM-event clicks and typing, the webRequest network log with response bodies, console capture from the first moment of a page load, `run_js` and saved scripts through the user scripts API, styles, Allow and Deny, read-only and paused tabs, uploads (a 3 MB file through a caught file picker, which also checks that big messages cross the bridge in parts), drops and paste, downloads, dialogs through the page hook, "Leave site?", waits across a navigation, tables, the image PDF, recording, flows, `click_at`, and the window that asks before an agent starts a session. Set `TETHER_FIREFOX` to run it in Zen or another fork. Both bridge tests register the bridge under a name or browser of their own and remove it afterwards, so an installed Tether is left alone. `npx web-ext lint -s dist/firefox` checks the manifest.
 
 ## Known limits
 
@@ -497,6 +524,7 @@ The tests load the built extension into Playwright's Chromium, serve test pages,
 - Recordings cover the top page, so a flow drafted from one has no steps inside embedded frames (written by hand or by an agent, steps can target them), and it keeps only the first page it opened as a step. Closed shadow roots are invisible to the outline and to flows.
 - In Chromium with Real input off, console output from the first moments of a page load can be missed. The debugger and Firefox both capture it.
 - Network and console logs start when a tab is shared and keep the last 400 entries per tab.
+- In Firefox an agent can't answer a dialog that opened outside its own action, and `save_pdf` either needs you to press Save or makes a PDF from screenshots. `emulate` is Chrome and Edge only.
 - Screenshots without the debugger, including all Firefox screenshots, bring the tab to the front first.
 - Imported userscripts: `@require` and `@resource` aren't loaded, `GM_xmlhttpRequest` uses the page's `fetch` and so is subject to CORS, and `GM_setValue` values are stored per site.
 - Imported UserCSS that uses `@var` settings or a preprocessor isn't supported.

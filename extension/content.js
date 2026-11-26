@@ -851,17 +851,291 @@
     return { note: `Scrolled ${amount > 0 ? "down" : "up"} ${Math.abs(amount)}px` };
   }
 
-  async function waitFor({ text, gone, ms, timeout = 15000 }) {
+  // `total` is the agent's whole timeout when the background continues a wait
+  // across a navigation with what is left of it.
+  async function waitFor({ text, gone, ms, timeout = 15000, total }) {
     if (ms) await new Promise((r) => setTimeout(r, ms));
     if (!text) return { note: `Waited ${ms || 0}ms` };
     const end = Date.now() + timeout;
     const needle = text.toLowerCase();
-    while (Date.now() < end) {
+    do {
       const has = (document.body?.innerText || "").toLowerCase().includes(needle);
       if (has !== !!gone) return { note: gone ? `“${text}” is gone` : `Found “${text}”` };
       await new Promise((r) => setTimeout(r, 200));
+    } while (Date.now() < end);
+    throw new Error(`Timed out after ${total ?? timeout}ms waiting for “${text}” to ${gone ? "disappear" : "appear"}.`);
+  }
+
+  // ---- tables and lists as data
+  // Real tables (<table>, ARIA table/grid) and repeating lists (results,
+  // orders, cards: a parent whose children share a structure). A list's
+  // columns are the text pieces most items have, found by their path inside
+  // the item; a piece that reads the same in every item ("Price") names the
+  // column after it.
+
+  const TABLE_SEL = 'table, [role="table"], [role="grid"], [role="treegrid"]';
+  const squash = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+  const absUrl = (h) => { try { return new URL(h, location.href).href; } catch { return h; } };
+
+  function deepQuery(root, sel, out = []) {
+    for (const el of root.querySelectorAll(sel)) out.push(el);
+    for (const el of root.querySelectorAll("*")) if (el.shadowRoot) deepQuery(el.shadowRoot, sel, out);
+    return out;
+  }
+
+  function cellValue(cell) {
+    const field = cell.querySelector?.("input, select, textarea");
+    let t = squash(cell.innerText);
+    if (!t && field) {
+      if (isSensitive(field)) t = "(hidden)";
+      else if (field.type === "checkbox" || field.type === "radio") t = field.checked ? "yes" : "no";
+      else t = squash(field.value ?? "");
     }
-    throw new Error(`Timed out after ${timeout}ms waiting for “${text}” to ${gone ? "disappear" : "appear"}.`);
+    if (!t) t = squash(cell.querySelector?.("img[alt], [aria-label], [title]")?.getAttribute("alt") || cell.querySelector?.("[aria-label]")?.getAttribute("aria-label") || cell.getAttribute?.("aria-label") || "");
+    const links = cell.tagName === "A" && cell.href ? [cell] : [...(cell.querySelectorAll?.("a[href]") || [])];
+    const href = links.length === 1 && !/^javascript:/i.test(links[0].getAttribute("href")) ? absUrl(links[0].getAttribute("href")) : "";
+    return { t, href };
+  }
+
+  function nearHeading(el) {
+    let cur = el;
+    for (let up = 0; cur && up < 4; up++, cur = cur.parentElement) {
+      for (let s = cur.previousElementSibling, n = 0; s && n < 4; s = s.previousElementSibling, n++) {
+        const h = /^H[1-6]$/.test(s.tagName) || s.getAttribute("role") === "heading" ? s : s.querySelector?.("h1,h2,h3,h4,h5,h6");
+        if (h && squash(h.innerText)) return clip(h.innerText, 60);
+      }
+    }
+    return "";
+  }
+
+  function tableName(el) {
+    return clip(el.getAttribute("aria-label") || (el.getAttribute("aria-labelledby") && nameOf(el)) || el.caption?.innerText || nearHeading(el) || "", 60);
+  }
+
+  // A matrix of cells, with rowspan and colspan expanded: a spanned row gets
+  // the value again, a spanned column only in headers.
+  function matrix(rows, cellsOf) {
+    const grid = [], kinds = [];
+    rows.forEach((tr, y) => {
+      grid[y] ||= [];
+      let x = 0;
+      const cells = cellsOf(tr);
+      kinds[y] = cells.length && cells.every((c) => c.tagName === "TH" || /columnheader/.test(c.getAttribute("role") || "")) ? "head" : "body";
+      for (const c of cells) {
+        while (grid[y][x] !== undefined) x++;
+        const v = cellValue(c);
+        const cs = Math.max(1, Math.min(Number(c.colSpan || c.getAttribute("aria-colspan")) || 1, 50));
+        let rs = Number(c.rowSpan ?? c.getAttribute("aria-rowspan") ?? 1);
+        if (rs === 0) rs = rows.length - y;
+        rs = Math.max(1, Math.min(rs || 1, 1000));
+        for (let dy = 0; dy < rs; dy++) {
+          grid[y + dy] ||= [];
+          for (let dx = 0; dx < cs; dx++) grid[y + dy][x + dx] = dx && kinds[y] !== "head" ? { t: "", href: "" } : v;
+        }
+        x += cs;
+      }
+    });
+    return { grid, kinds };
+  }
+
+  function gridToData(grid, kinds, inHead) {
+    let heads = [];
+    let i = 0;
+    while (i < grid.length && (kinds[i] === "head" || inHead?.[i])) heads.push(grid[i++]);
+    const body = grid.slice(i).filter((r) => r && r.some((c) => c?.t || c?.href));
+    const width = Math.max(0, ...grid.map((r) => r?.length || 0));
+    const names = [];
+    for (let x = 0; x < width; x++) {
+      const parts = [];
+      for (const h of heads) { const t = h?.[x]?.t; if (t && parts[parts.length - 1] !== t) parts.push(t); }
+      names.push(parts.join(" / ") || `col${x + 1}`);
+    }
+    return withLinks(names, body.map((r) => names.map((_, x) => r[x] || { t: "", href: "" })));
+  }
+
+  // A column whose cells are links gets a "<name> link" column next to it.
+  function withLinks(names, rows) {
+    const cols = [], out = rows.map(() => []);
+    names.forEach((n, x) => {
+      cols.push(n);
+      rows.forEach((r, y) => out[y].push(r[x].t));
+      if (rows.some((r) => r[x].href && r[x].href !== r[x].t)) {
+        cols.push(`${n} link`);
+        rows.forEach((r, y) => out[y].push(r[x].href));
+      }
+    });
+    const seen = new Map();
+    return { columns: cols.map((c) => { const k = seen.get(c) || 0; seen.set(c, k + 1); return k ? `${c} ${k + 1}` : c; }), rows: out };
+  }
+
+  function tableData(el) {
+    if (el.tagName === "TABLE") {
+      const rows = [...el.rows].filter((r) => r.closest("table") === el);
+      const { grid, kinds } = matrix(rows, (tr) => [...tr.cells]);
+      const inHead = rows.map((r) => r.parentElement?.tagName === "THEAD");
+      return gridToData(grid, kinds, inHead);
+    }
+    const rows = [...el.querySelectorAll('[role="row"]')].filter((r) => r.closest(TABLE_SEL) === el);
+    const { grid, kinds } = matrix(rows, (r) => [...r.querySelectorAll('[role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"]')].filter((c) => c.closest('[role="row"]') === r));
+    return gridToData(grid, kinds);
+  }
+
+  const sig = (el) => el.tagName + "." + [...el.classList].filter((c) => !/\d/.test(c)).sort().join(".");
+
+  // The children of el that repeat, or null.
+  function repeating(el) {
+    const kids = [...el.children].filter((k) => !SKIP.has(k.tagName));
+    if (kids.length < 3) return null;
+    const by = new Map();
+    for (const k of kids) by.set(sig(k), [...(by.get(sig(k)) || []), k]);
+    const [best] = [...by.values()].sort((a, b) => b.length - a.length);
+    if (best.length < 3 || best.length < kids.length * 0.6) return null;
+    const shown = best.filter((k) => squash(k.innerText));
+    return shown.length >= 3 ? shown : null;
+  }
+
+  // The text pieces of one list item, keyed by their path inside it.
+  function pieces(item) {
+    const out = [];
+    const counts = new Map();
+    const walk = (el, path) => {
+      for (const k of el.children) {
+        if (SKIP.has(k.tagName)) continue;
+        const st = getComputedStyle(k);
+        if (st.display === "none" || st.visibility === "hidden") continue;
+        let p = path + ">" + sig(k);
+        const n = counts.get(p) || 0;
+        counts.set(p, n + 1);
+        if (n) p += "#" + n;
+        const own = squash([...k.childNodes].filter((c) => c.nodeType === 3).map((c) => c.textContent).join(" "));
+        const leaf = !k.children.length;
+        const text = leaf ? squash(k.innerText) || squash(k.getAttribute("alt") || k.getAttribute("aria-label") || "") : own;
+        const href = k.tagName === "A" && k.getAttribute("href") && !/^javascript:/i.test(k.getAttribute("href")) ? absUrl(k.getAttribute("href")) : "";
+        const field = /^(INPUT|SELECT|TEXTAREA)$/.test(k.tagName);
+        if (text || href || field) out.push({ key: p, el: k, text: field ? (isSensitive(k) ? "(hidden)" : k.type === "checkbox" ? (k.checked ? "yes" : "no") : squash(k.value)) : text, href: leaf || !k.querySelector("a[href]") ? href : "" });
+        if (!leaf) walk(k, p);
+      }
+    };
+    const own = squash([...item.childNodes].filter((c) => c.nodeType === 3).map((c) => c.textContent).join(" "));
+    if (own) out.push({ key: "", el: item, text: own, href: item.tagName === "A" ? absUrl(item.getAttribute("href") || "") : "" });
+    walk(item, "");
+    return out;
+  }
+
+  const humanName = (el, key) => {
+    const cls = [...(el.classList || [])].find((c) => !/\d/.test(c) && c.length > 2 && !/^(text|font|flex|grid|col|row|p[xytblr]?|m[xytblr]?|w|h|block|inline|item|wrap|inner|container)(-|$)/.test(c));
+    const name = el.getAttribute("aria-label") || el.getAttribute("itemprop") || Object.keys(el.dataset || {})[0] || cls || "";
+    return squash(name.replace(/[-_]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2")).toLowerCase() || key.split(">").pop().split(".")[0].toLowerCase();
+  };
+
+  // items: [[piece]] for each item. Returns columns and rows.
+  function listToData(items) {
+    const freq = new Map(), first = new Map(), sample = new Map(), values = new Map();
+    items.forEach((ps, i) => {
+      for (const [j, p] of ps.entries()) {
+        if (!freq.has(p.key)) { freq.set(p.key, 0); first.set(p.key, i * 1000 + j); sample.set(p.key, p.el); values.set(p.key, new Set()); }
+        freq.set(p.key, freq.get(p.key) + 1);
+        values.get(p.key).add(p.text);
+      }
+    });
+    let keys = [...freq.keys()].filter((k) => freq.get(k) >= Math.max(1, items.length * 0.5)).sort((a, b) => first.get(a) - first.get(b));
+    if (!keys.length) keys = [...freq.keys()];
+    // A piece with the same text in every item is a label for the next one.
+    const label = new Map();
+    const constant = (k) => items.length >= 2 && values.get(k).size === 1 && freq.get(k) >= items.length * 0.8 && [...values.get(k)][0].length < 40 && ![...values.get(k)][0].match(/^\$|\d/);
+    const kept = [];
+    keys.forEach((k, i) => {
+      if (constant(k) && keys[i + 1] && !constant(keys[i + 1])) label.set(keys[i + 1], [...values.get(k)][0].replace(/[:#]\s*$/, "").trim());
+      else if (!constant(k) || !keys[i + 1]) kept.push(k);
+    });
+    const names = kept.map((k) => label.get(k) || humanName(sample.get(k), k) || "value");
+    const rows = items.map((ps) => kept.map((k) => { const p = ps.find((x) => x.key === k); return { t: p?.text || "", href: p?.href || "" }; }));
+    return withLinks(names, rows);
+  }
+
+  function listData(el, items) {
+    return listToData((items || repeating(el) || []).map(pieces));
+  }
+
+  // Everything on the page that reads as a table, biggest first.
+  function findTables() {
+    const found = [];
+    for (const t of deepQuery(document, TABLE_SEL)) {
+      if (t.parentElement?.closest?.(TABLE_SEL) && t.tagName === "TABLE" && t.closest("td, th")) continue; // a layout table inside a cell
+      if (!visible(t, getComputedStyle(t))) continue;
+      const d = tableData(t);
+      if (d.rows.length) found.push({ el: t, kind: "table", data: d });
+    }
+    for (const el of deepQuery(document, "ul, ol, div, section, main, tbody, dl, [role=list], [role=feed]")) {
+      if (el.closest(TABLE_SEL) || !visible(el, getComputedStyle(el))) continue;
+      const items = repeating(el);
+      if (!items) continue;
+      if (el.closest("nav, [role=navigation], header, footer") && !el.closest("main")) continue;
+      const d = listData(el, items);
+      if (d.columns.length && d.rows.length >= 3) found.push({ el, kind: "list", data: d });
+    }
+    // A list inside another found list's item is part of it.
+    return found.filter((f) => !found.some((g) => g !== f && g.kind === "list" && f.kind === "list" && g.el.contains(f.el) && g.data.rows.length >= f.data.rows.length));
+  }
+
+  function scrollerFor(el) {
+    for (let cur = el; cur && cur !== document.body; cur = cur.parentElement) {
+      const st = getComputedStyle(cur);
+      if (/(auto|scroll)/.test(st.overflowY) && cur.scrollHeight > cur.clientHeight + 4) return cur;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
+  async function tables({ ref, maxRows = 5000, scrollToEnd }) {
+    if (!ref) {
+      const found = findTables().slice(0, 15);
+      return { found: found.map((f) => ({ ref: refFor(f.el), kind: f.kind, name: tableName(f.el), rows: f.data.rows.length, columns: f.data.columns.slice(0, 12) })) };
+    }
+    let el = byRef(ref);
+    const asTable = el.closest(TABLE_SEL);
+    if (asTable) el = asTable;
+    else if (!repeating(el)) {
+      // A ref on one item, or on a wrapper around the list.
+      const up = el.parentElement && repeating(el.parentElement) ? el.parentElement : findTables().find((f) => f.el.contains(el) || el.contains(f.el))?.el;
+      if (!up) throw new Error("That element isn't a table or a list of similar items. Call extract_table without ref to see what Tether found.");
+      el = up;
+    }
+    const kind = asTable ? "table" : "list";
+    const read = () => (kind === "table" ? tableData(el) : listData(el));
+    if (!scrollToEnd) {
+      const d = read();
+      return { ...d, rows: d.rows.slice(0, maxRows), total: d.rows.length, kind, name: tableName(el), url: location.href };
+    }
+    // Scroll the list's container to the end and merge what comes in. A
+    // virtualised list drops rows above the screen, so rows are merged by text.
+    const box = scrollerFor(el);
+    const seen = new Set();
+    let columns = null, rows = [], idle = 0;
+    for (let round = 0; round < 200 && rows.length < maxRows && idle < 3; round++) {
+      const d = read();
+      if (!columns || d.columns.length > columns.length) columns = d.columns;
+      let fresh = 0;
+      for (const r of d.rows) {
+        const k = r.join("\u0001");
+        if (seen.has(k)) continue;
+        seen.add(k);
+        rows.push(Object.fromEntries(d.columns.map((c, i) => [c, r[i]])));
+        fresh++;
+      }
+      const before = box.scrollTop;
+      box.scrollTop = box.scrollHeight;
+      if (box === document.scrollingElement) window.scrollTo(0, box.scrollHeight);
+      const t0 = Date.now();
+      let grew = false;
+      while (Date.now() - t0 < 1500) {
+        await new Promise((r) => setTimeout(r, 150));
+        if (read().rows.length !== d.rows.length || box.scrollHeight > before + box.clientHeight + 1) { grew = true; break; }
+      }
+      idle = fresh || grew ? 0 : idle + 1;
+      if (!grew && box.scrollTop === before && !fresh) idle++;
+    }
+    const out = rows.slice(0, maxRows).map((o) => columns.map((c) => o[c] ?? ""));
+    return { columns, rows: out, total: rows.length, kind, name: tableName(el), url: location.href, scrolled: true };
   }
 
   // ---- uploads
@@ -1683,7 +1957,7 @@
 
   // ------------------------------------------------------------ wiring
 
-  const handlers = { snapshot, readText, locate, focusFor, click, hover, type, fill, select, press, scroll, waitFor, uploadTarget, uploadDone, uploadHints, dragPoints, dragDone, listMedia, mediaRead, videoFrame, risk, find, clickAt, pointAt, viewport };
+  const handlers = { snapshot, readText, tables, locate, focusFor, click, hover, type, fill, select, press, scroll, waitFor, uploadTarget, uploadDone, uploadHints, dragPoints, dragDone, listMedia, mediaRead, videoFrame, risk, find, clickAt, pointAt, viewport };
 
   api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.agents) agents = msg.agents;

@@ -25,7 +25,7 @@ const read = (f) => fs.readFileSync(f, "utf8");
   const names = Object.keys(ANNOTATIONS).filter((n) => !LOADERS.includes(n));
   ok(new Set(grouped).size === grouped.length, "no tool is in two groups");
   ok(names.every((n) => grouped.includes(n)) && grouped.every((n) => ANNOTATIONS[n]), "every tool is in exactly one group");
-  ok(GROUPS.core.tools.length <= 24, `the core group stays small (${GROUPS.core.tools.length} tools)`);
+  ok(GROUPS.core.tools.length <= 26, `the core group stays small (${GROUPS.core.tools.length} tools)`);
 }
 
 // ---------------------------------------------------------------- setup
@@ -243,6 +243,33 @@ const cli = process.platform === "win32" ? "C:\\Users\\me\\AppData\\Roaming\\npm
   const draft = draftSteps("forms.test", "u1");
   ok(draft.map((s) => s.do).join() === "open,upload" && draft[1].name === "Upload CV" && draft[1].value === "{{file}}", "the click that opened a file dialog becomes an upload step with a {{file}} input");
   ok(holesIn(draft).includes("file"), "and file is one of the flow's inputs");
+}
+
+// ---------------------------------------------------------------- tables and PDFs
+{
+  const { toCsv, toMarkdown, toJson, writeTable } = await import("../host/tables.js");
+  const cols = ["Name", "Note"], rows = [["Asha", 'says "hi", twice'], ["=cmd()", "a|b"]];
+  const csv = toCsv(cols, rows);
+  ok(csv.includes('"says ""hi"", twice"') && csv.includes("'=cmd()") && csv.endsWith("\r\n"), "CSV quotes commas and quotes, and defuses spreadsheet formulas");
+  ok(toCsv(["n"], [["-5"], ["-$3"]]).includes("\r\n-5\r\n-$3"), "negative numbers stay numbers in CSV");
+  ok(toMarkdown(cols, rows).includes("| =cmd() | a\\|b |"), "Markdown escapes pipes");
+  ok(JSON.parse(toJson(cols, rows))[0].Note === 'says "hi", twice', "JSON keys rows by column");
+  const f = writeTable({ columns: cols, rows, host: "shop.test", name: "My orders", format: "csv" });
+  ok(f.includes(path.join("tables", "shop.test")) && /My-orders-.*\.csv$/.test(f) && read(f) === csv, "big tables are written under tables/<site>/");
+
+  process.env.TETHER_DOWNLOADS = path.join(tmp, "dl");
+  const { imagesToPdf, pageCount, pdfName, writePdf } = await import("../host/pdf.js");
+  // A 1x1 JPEG.
+  const jpg = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
+  const pdf = imagesToPdf([{ data: jpg, width: 1, height: 1 }, { data: jpg, width: 1, height: 2 }]);
+  const s = pdf.toString("latin1");
+  const xref = Number(/startxref\n(\d+)/.exec(s)[1]);
+  ok(s.startsWith("%PDF-1.4") && s.slice(xref, xref + 4) === "xref" && pageCount(pdf) === 2 && s.includes("/MediaBox [0 0 595 1190]"), "screenshots become a PDF with one page each and a correct xref");
+  ok(pdfName("", "Invoice: May/June") === "Invoice May June.pdf" && pdfName("a.pdf") === "a.pdf" && pdfName("../../x") === "x.pdf", "PDF names come from the title and can't leave the folder");
+  const p1 = writePdf(pdf, "same"), p2 = writePdf(pdf, "same");
+  ok(p1 !== p2 && /same \(2\)\.pdf$/.test(p2), "a second PDF with the same name doesn't replace the first");
+  const flow = saveFlow({ site: "bank.test", name: "statement pdf", steps: [{ do: "open", url: "https://bank.test/s" }, { do: "click", name: "Close account", dialog: "dismiss" }, { do: "pdf", value: "statement" }] });
+  ok(flow.steps[2].do === "pdf" && flow.steps[1].dialog === "dismiss", "flows take a pdf step and a dialog answer on a click");
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

@@ -25,7 +25,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const root = path.resolve(import.meta.dirname, "..");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tether-fx-"));
 const PORT = 47894;
-const env = { ...process.env, TETHER_HOME: home, TETHER_PORT: String(PORT) };
+const env = { ...process.env, TETHER_DOWNLOADS: path.join(home, "pdf-out"), TETHER_HOME: home, TETHER_PORT: String(PORT) };
 const win = process.platform === "win32";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const ok = (c, m) => {
@@ -82,7 +82,18 @@ const handler = (req, res) => {
   res.setHeader("content-type", "text/html; charset=utf-8");
   // A strict policy: run_js and Tether's own UI must still work on such a page.
   if (req.url.startsWith("/strict")) res.setHeader("content-security-policy", "default-src 'self'; script-src 'unsafe-inline' 'self'");
+  if (req.url.startsWith("/fx-")) return void setTimeout(() => res.end(fxPages[req.url] || "<title>Other</title>"), req.url === "/fx-later" ? 1200 : 0);
   res.end(req.url.startsWith("/widget") ? widget : page());
+};
+const fxPages = {
+  "/fx-later": "<!doctype html><title>Later</title><h1>Arrived</h1>",
+  "/fx-tables": `<!doctype html><title>Tables</title><h1>Orders</h1><table><caption>Invoices</caption><tr><th>Number</th><th>Total</th></tr><tr><td><a href="/inv/1">INV-1</a></td><td>$10</td></tr><tr><td><a href="/inv/2">INV-2</a></td><td>$20</td></tr></table>`,
+  "/fx-dialogs": `<!doctype html><title>Dialogs</title><h1>Dialogs</h1>
+<button onclick="alert('Saved it')">Alert</button>
+<button onclick="window.c = confirm('Keep going?')">Check</button>
+<button onclick="window.p = prompt('Your name?', 'anon')">Prompt</button>
+<input aria-label="Draft" oninput="window.dirty = true">
+<script>addEventListener('beforeunload', (e) => { if (window.dirty) { e.preventDefault(); e.returnValue = ''; } });</script>`,
 };
 const srv = http.createServer(handler).listen(0);
 const frameSrv = http.createServer(handler).listen(0);
@@ -141,6 +152,8 @@ opts.setPreference("browser.download.folderList", 2);
 opts.setPreference("browser.download.dir", downloads);
 opts.setPreference("browser.helperApps.neverAsk.saveToDisk", "text/csv");
 opts.setPreference("browser.download.alwaysOpenPanel", false);
+// Leave dialogs to Tether: WebDriver would answer them itself.
+opts.set("unhandledPromptBehavior", "ignore");
 // System access is what lets WebDriver open moz-extension:// pages.
 const driver = await new Builder().forBrowser("firefox").setFirefoxOptions(opts).setFirefoxService(new firefox.ServiceBuilder().addArguments("--allow-system-access")).build();
 const caps = await driver.getCapabilities();
@@ -338,6 +351,43 @@ try {
   await call("click", { tab: handle, ref: ref("Download report", snap) });
   t = await call("wait_for_download", { tab: handle, timeout_seconds: 25 });
   ok(/report.*\.csv/.test(t.text) && /complete/.test(t.text), "wait_for_download returns the finished file");
+
+  // ---- tables, waits across a navigation, a PDF from screenshots, dialogs through the page hook
+  {
+    await call("navigate", { tab: handle, url: site + "/fx-tables" });
+    t = await call("extract_table", { tab: handle });
+    const tref = t.text.match(/(e\d+) table “Invoices”: 2 rows; Number, Number link, Total/)?.[1];
+    ok(!!tref, "extract_table lists the table");
+    t = await call("extract_table", { tab: handle, ref: tref, format: "csv" });
+    ok(/INV-2,http[^,]*\/inv\/2,\$20/.test(t.text), "and reads it as CSV with the link");
+    await onPage("setTimeout(() => { location.href = '/fx-later'; }, 300);");
+    t = await call("wait_for", { tab: handle, text: "Arrived", timeout: 8000 });
+    ok(!t.r.isError && /after the page changed/.test(t.text), "wait_for keeps waiting through a navigation");
+    t = await call("save_pdf", { tab: handle, as_image: true, filename: "later" });
+    const pdf = t.text.match(/^Saved (.*\.pdf)$/m)?.[1];
+    ok(pdf && fs.readFileSync(pdf).subarray(0, 5).toString() === "%PDF-" && /screenshots/.test(t.text), "save_pdf with as_image makes a PDF with no dialog");
+    t = await call("emulate", { tab: handle, device: "Pixel 8" });
+    ok(t.r.isError && /Chrome and Edge/.test(t.text), "emulate says it is Chrome and Edge only");
+
+    await call("navigate", { tab: handle, url: site + "/fx-dialogs" });
+    let s = (await call("snapshot", { tab: handle })).text;
+    t = await call("click", { tab: handle, ref: ref("Alert", s) });
+    ok(/alert: “Saved it”\. Tether pressed OK/.test(t.text), "an alert during an action is answered by the hook");
+    t = await call("click", { tab: handle, ref: ref("Check", s) });
+    ok(/answered Cancel/.test(t.text) && (await onPage("return window.c;")) === false, "a confirm gets Cancel, with how to accept");
+    t = await call("click", { tab: handle, ref: ref("Check", s), dialog: "accept" });
+    ok(/answered OK/.test(t.text) && (await onPage("return window.c;")) === true, "dialog: accept answers OK");
+    t = await call("click", { tab: handle, ref: ref("Prompt", s), dialog: "accept", dialog_text: "Uday" });
+    ok((await onPage("return window.p;")) === "Uday", "a prompt gets the agent's text");
+    ok(await onPage("return window.confirm.toString().includes('native code');"), "the hook looks native to the page");
+    await call("type", { tab: handle, ref: ref("Draft", s), text: "unsaved" });
+    t = await call("navigate", { tab: handle, url: site + "/fx-later" });
+    ok(t.r.isError && /unsaved changes/.test(t.text) && /leave: true/.test(t.text), "Firefox: leaving unsaved work stops first and says how to leave");
+    t = await call("navigate", { tab: handle, url: site + "/fx-later", leave: true });
+    ok(!t.r.isError && /Arrived/.test(t.text), "leave: true leaves without a Leave site? box");
+    await call("navigate", { tab: handle, url: site });
+    snap = (await call("snapshot", { tab: handle })).text;
+  }
 
   // ---- recording, and a flow that reaches a shadow root and a frame
   await msg({ type: "startRec", tabId });

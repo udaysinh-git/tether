@@ -41,6 +41,10 @@ export const ANNOTATIONS = {
   run_js: write("Run JavaScript in the page", { destructive: true, openWorld: true }),
   upload_file: write("Upload files from this computer", { openWorld: true }),
   drag: write("Drag an element onto another", { destructive: true, openWorld: true }),
+  emulate: write("Emulate a device or network", { idempotent: true }),
+  save_pdf: write("Save the page as a PDF", { idempotent: false }),
+  extract_table: read("Read a table or list as data"),
+  answer_dialog: write("Answer a dialog on the page", { destructive: true, openWorld: true }),
   click_at: write("Click at a point", { destructive: true, openWorld: true }),
 
   // tools that stay out of the agent's context until it asks for them
@@ -106,15 +110,15 @@ export const ANNOTATIONS = {
 export const GROUPS = {
   core: {
     about: "tabs and sessions, reading pages, clicking, typing, screenshots, running JavaScript",
-    tools: ["list_tabs", "open_tab", "close_tab", "navigate", "start_session", "end_session", "request_bypass", "wait_for_user", "snapshot", "read_text", "wait_for", "screenshot", "click", "hover", "type", "fill_form", "select_option", "press_key", "scroll", "run_js", "upload_file", "drag", "click_at"],
+    tools: ["list_tabs", "open_tab", "close_tab", "navigate", "start_session", "end_session", "request_bypass", "wait_for_user", "snapshot", "read_text", "wait_for", "screenshot", "click", "hover", "type", "fill_form", "select_option", "press_key", "scroll", "run_js", "upload_file", "drag", "click_at", "answer_dialog", "extract_table"],
   },
   devtools: {
     about: "the network log with request and response bodies, console output and errors, cookies",
     tools: ["network_requests", "network_request", "console_messages", "cookies"],
   },
   media: {
-    about: "list and save images, video, audio and streams, grab a video frame, wait for and list downloads",
-    tools: ["list_media", "save_media", "video_frame", "wait_for_download", "download_file", "list_downloads"],
+    about: "list and save images, video, audio and streams, grab a video frame, wait for and list downloads, save the page as a PDF",
+    tools: ["list_media", "save_media", "video_frame", "wait_for_download", "download_file", "list_downloads", "save_pdf"],
   },
   watchers: {
     about: "check a page on a schedule and notify the user when something changes",
@@ -123,6 +127,10 @@ export const GROUPS = {
   customize: {
     about: "restyle a site with saved CSS, save userscripts that run on it, read and resolve change requests the user sends from the Tether popup",
     tools: ["apply_css", "clear_preview", "save_style", "list_styles", "get_style", "delete_style", "list_scripts", "save_script", "get_script", "run_script", "install_userscript", "delete_script", "get_requests", "resolve_request"],
+  },
+  testing: {
+    about: "make a tab act like a phone or tablet, a slow or offline network, dark mode or another location (Chrome and Edge)",
+    tools: ["emulate"],
   },
   sites: {
     about: "what Tether recorded about how the user uses a site, notes kept between sessions, and flows that replay a recorded task in one call",

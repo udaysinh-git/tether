@@ -317,7 +317,7 @@ async function onHostMessage(sock, raw) {
       try {
         result = await handleCall(msg.method, msg.params || {});
       } catch (e) {
-        error = e?.message || String(e);
+        error = pageGone(e) ? "The page navigated while Tether was using it. Call snapshot to read the new page." : e?.message || String(e);
       }
       if (sock.readyState === 1) sock.send(JSON.stringify({ type: "result", id: msg.id, result, error }));
       break;
@@ -512,7 +512,7 @@ async function downloadUrl({ url, filename }) {
 // (a CAPTCHA, a 2FA code, a login) with wait_for_user and continue on Done.
 
 const pauseWaiters = new Map(); // tabId -> [resolve]
-const READ_ONLY = new Set(["snapshot", "readText", "network", "networkDetail", "console", "cookies", "waitUser", "listMedia", "mediaInfo", "mediaRead", "videoFrame", "downloads", "find"]);
+const READ_ONLY = new Set(["snapshot", "readText", "tables", "savePdf", "network", "networkDetail", "console", "cookies", "waitUser", "listMedia", "mediaInfo", "mediaRead", "videoFrame", "downloads", "find"]);
 
 function pauseTab(tabId, info) {
   state.paused.set(tabId, { ...info, since: Date.now() });
@@ -558,7 +558,7 @@ async function waitUser(tabId, { agent, message, timeout = 300000, keep = false 
 
 // ---------------------------------------------------------------- read only + asking first
 // Actions that change a page. A read-only tab refuses them all.
-const ACTING = new Set(["click", "clickAt", "hover", "type", "fill", "select", "press", "upload", "drag", "runJs", "runItem", "previewCss", "navigate", "closeTab", "styleShots"]);
+const ACTING = new Set(["emulate", "click", "clickAt", "hover", "type", "fill", "select", "press", "upload", "drag", "runJs", "runItem", "previewCss", "navigate", "closeTab", "styleShots"]);
 // Actions the user can be asked to allow first. Risky ones (a button that
 // buys, sends, posts or deletes; Enter in such a form) ask by default; a site
 // set to "every action" asks for all of these, and "never" trusts the site.
@@ -665,6 +665,7 @@ async function gate(tabId, method, p) {
   const what = kind === "submit" && risk?.risky ? `the form with ${risk.what}` : risk?.what;
   const action = kind === "submit" && risk?.risky ? `submit ${what}` : describeAction(method, p, what);
   await confirmAction(tabId, p.agent, action, risk?.reason, p.askWaitMs);
+  p.userAllowed = true; // a confirm box this action opens is part of what they allowed
 }
 
 // What is under a point, for click_at. A point inside another site's frame is
@@ -750,7 +751,7 @@ function expireConfirm(tabId, id) {
 // this browser session only.
 const FEED_MAX = 200;
 // Tools whose finished result (from the page) is a better line than the host's summary.
-const FEED_FROM_RESULT = new Set(["click", "click_at", "hover", "type", "fill_form", "select_option", "press_key", "scroll", "upload_file", "drag", "navigate"]);
+const FEED_FROM_RESULT = new Set(["answer_dialog", "click", "click_at", "hover", "type", "fill_form", "select_option", "press_key", "scroll", "upload_file", "drag", "navigate"]);
 const FEED_METHODS = new Set(["click", "clickAt", "hover", "type", "fill", "select", "press", "scroll", "upload", "drag", "navigate"]);
 let feedTimer;
 
@@ -780,6 +781,54 @@ async function persistWindows() {
   await api.storage.local.set({ keep_agentWindows: [...state.agentWindows] });
 }
 
+// ---------------------------------------------------------------- tab groups
+// An agent's tabs go in one tab group per window. tabs.group needs no
+// permission; naming the group after the agent and giving each agent its own
+// colour needs tabGroups, which the user can turn on in Tether's settings.
+
+const GROUP_COLORS = ["blue", "purple", "cyan", "green", "orange", "pink", "red", "yellow"];
+const agentGroups = new Map(); // `${windowId}:${agent}` -> groupId
+
+function groupColor(agent) {
+  let h = 0;
+  for (const ch of String(agent)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return GROUP_COLORS[h % GROUP_COLORS.length];
+}
+
+async function groupTab(tabId, agent) {
+  if (!api.tabs.group) return;
+  const { groupTabs } = await api.storage.local.get("groupTabs");
+  if (groupTabs === false) return;
+  const tab = await api.tabs.get(tabId).catch(() => null);
+  if (!tab || tab.pinned || (tab.groupId ?? -1) !== -1) return;
+  agent = agent || "Agent";
+  const key = `${tab.windowId}:${agent}`;
+  let gid = agentGroups.get(key);
+  if (gid == null) {
+    // After a restart: a group one of this agent's tabs is already in.
+    const mates = await api.tabs.query({ windowId: tab.windowId }).catch(() => []);
+    gid = mates.find((t) => t.id !== tabId && (t.groupId ?? -1) !== -1 && state.shared.get(t.id)?.by === "agent" && state.shared.get(t.id)?.agent === agent)?.groupId;
+  }
+  try {
+    if (gid != null) {
+      await api.tabs.group({ groupId: gid, tabIds: [tabId] });
+      return;
+    }
+  } catch {} // the group is gone
+  try {
+    gid = await api.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
+    agentGroups.set(key, gid);
+    await nameGroup(gid, agent);
+  } catch {}
+}
+
+async function nameGroup(gid, agent) {
+  const tg = api.tabGroups;
+  if (!tg?.update) return;
+  if (!(await api.permissions.contains({ permissions: ["tabGroups"] }).catch(() => false))) return;
+  await tg.update(gid, { title: agent, color: groupColor(agent) }).catch(() => {});
+}
+
 async function startSession({ agent, reason, url, mode = "window" }) {
   const s = await settings();
   if (mode === "current") {
@@ -806,9 +855,10 @@ async function startSession({ agent, reason, url, mode = "window" }) {
   // window, so the first tab isn't necessarily ours: take the active one.
   const tabs = win.tabs?.length ? win.tabs : await api.tabs.query({ windowId: win.id });
   const tab = tabs.find((t) => t.active && !t.pinned) || tabs.find((t) => !t.pinned) || tabs.find((t) => t.active) || tabs[0];
-  state.shared.set(tab.id, { by: "agent", since: Date.now() });
+  state.shared.set(tab.id, { by: "agent", since: Date.now(), agent });
   await persist();
   setBadge(tab.id, true);
+  await groupTab(tab.id, agent);
   await attachCdp(tab.id);
   if (url) {
     await waitForLoad(tab.id).catch(() => {});
@@ -978,6 +1028,7 @@ api.tabs.onActivated.addListener(async () => {
 });
 
 api.webNavigation.onCommitted.addListener(async (d) => {
+  if (d.frameId === 0) for (const f of commitWaiters.get(d.tabId) || []) f();
   await ready;
   if (d.frameId !== 0) return;
   // A new document: nothing we inserted survives.
@@ -1365,6 +1416,63 @@ async function ensureContent(tabId, frameId = 0) {
   await api.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ["content.js"] });
 }
 
+// The browser's ways of saying the page's script went away under a call:
+// the page navigated, reloaded or went into the back/forward cache.
+const PAGE_GONE = /message channel closed|Receiving end does not exist|Frame with ID \d+ (was removed|is showing error page)|frame was removed|Message manager disconnected|Actor '?Conduits'? destroyed|back\/forward cache|page (has been|was) (closed|unloaded)|No frame with id 0/i;
+const pageGone = (e) => PAGE_GONE.test(e?.message || String(e || ""));
+
+// Firefox keeps a call to a page that navigates away waiting instead of
+// failing it, so content calls that may span a navigation race this.
+const commitWaiters = new Map(); // tabId -> Set(fn)
+function raceNavigation(tabId, work) {
+  let off;
+  const nav = new Promise((_, reject) => {
+    const f = () => reject(new Error("message channel closed: the page navigated"));
+    const set = commitWaiters.get(tabId) || new Set();
+    set.add(f);
+    commitWaiters.set(tabId, set);
+    off = () => set.delete(f);
+  });
+  nav.catch(() => {});
+  return Promise.race([work, nav]).finally(off);
+}
+
+// Runs a content call once more after the page that was asked finished
+// navigating. The callback gets whether it is the second try.
+async function acrossNavigation(tabId, fn, timeout = 15000) {
+  try {
+    return await raceNavigation(tabId, fn(false));
+  } catch (e) {
+    if (!pageGone(e)) throw e;
+    await waitForLoad(tabId, timeout);
+    return fn(true);
+  }
+}
+
+// wait_for keeps waiting through navigations, with the time that is left.
+async function waitAcross(tabId, p) {
+  if (p.ms) await sleep(p.ms);
+  if (!p.text) return { note: `Waited ${p.ms || 0}ms` };
+  const total = p.timeout ?? 15000;
+  const end = Date.now() + total;
+  let moved = null;
+  for (;;) {
+    try {
+      const r = await raceNavigation(tabId, toContent(tabId, { cmd: "waitFor", text: p.text, gone: p.gone, timeout: Math.max(0, end - Date.now()), total }));
+      return moved ? { note: `${r.note} (after the page changed to ${moved})` } : r;
+    } catch (e) {
+      // A page that can't be scripted only counts while it is still loading.
+      const loading = (await api.tabs.get(tabId).catch(() => null))?.status === "loading";
+      if (!pageGone(e) && !(loading && /Cannot access|cannot be scripted|Missing host permission/i.test(e?.message || ""))) throw e;
+      if (Date.now() >= end) throw new Error(`Timed out after ${total}ms waiting for “${p.text}” to ${p.gone ? "disappear" : "appear"}${moved ? ` (the page changed to ${moved} while waiting)` : ""}.`);
+      // Mid-navigation the new document can't be scripted yet: wait for it.
+      const t = await waitForLoad(tabId, Math.max(300, end - Date.now()));
+      moved = shortUrl(t?.url);
+      await sleep(100);
+    }
+  }
+}
+
 async function toContent(tabId, msg, inject = true, frameId = 0) {
   if (inject) await ensureContent(tabId, frameId);
   const res = await api.tabs.sendMessage(tabId, { ...msg, agents: state.agents }, { frameId });
@@ -1434,9 +1542,8 @@ function updatePills() {
 }
 
 function injectConsoleHook(tabId) {
-  return api.scripting
-    .executeScript({ target: { tabId, allFrames: false }, world: "MAIN", injectImmediately: true, func: consoleHook })
-    .catch(() => {});
+  const run = (func) => api.scripting.executeScript({ target: { tabId, allFrames: false }, world: "MAIN", injectImmediately: true, func }).catch(() => {});
+  return Promise.all([run(consoleHook), run(dialogHook)]);
 }
 
 // Firefox: a page's own scripts can run before the hook lands, and what they
@@ -1537,6 +1644,8 @@ if (HAS_CDP) {
   api.debugger.onDetach.addListener((src, reason) => {
     if (src.tabId == null) return;
     state.cdp.delete(src.tabId);
+    openDialogs.delete(src.tabId);
+    if (emulating.delete(src.tabId)) broadcast();
     // The user pressed Cancel on the "started debugging" bar: respect it for this tab.
     if (reason === "canceled_by_user") state.cdpRefused.add(src.tabId);
   });
@@ -1594,6 +1703,12 @@ if (HAS_CDP) {
         pushConsole(tabId, { level: "error", text: d.exception?.description || d.text, at: p.timestamp, source: d.url && `${d.url}:${d.lineNumber + 1}` });
         break;
       }
+      case "Page.javascriptDialogOpening":
+        onDialogOpened(tabId, p);
+        break;
+      case "Page.javascriptDialogClosed":
+        openDialogs.delete(tabId);
+        break;
       case "Page.fileChooserOpened":
         chooserWaiters.get(tabId)?.(p);
         break;
@@ -1768,12 +1883,14 @@ async function handleCall(method, p) {
     const ps = state.paused.get(tabId);
     throw new Error(ps.by === "agent" ? "Waiting for the user to press Done on this tab. Call wait_for_user to wait for them." : "The user paused this tab. Call wait_for_user to wait until they resume, or ask them in chat.");
   }
+  // A dialog open in the page blocks it (Chromium): say so instead of hanging.
+  if (tabId != null && openDialogs.has(tabId) && !DIALOG_FREE.has(method)) throw new Error(dialogOpenNote(openDialogs.get(tabId)));
   if (tabId != null && ACTING.has(method)) {
     if (state.shared.get(tabId)?.mode === "read") throw new Error(READ_ONLY_NOTE);
     if (state.confirming.has(tabId) && !ASKABLE.has(method)) throw new Error(STILL_DECIDING);
     await gate(tabId, method, p);
   }
-  const res = await runCall(method, p);
+  const res = tabId != null && DIALOG_ACTIONS.has(method) ? await withDialogs(tabId, p, () => runCall(method, p)) : await runCall(method, p);
   if (tabId != null && FEED_METHODS.has(method)) {
     const line = method === "navigate" ? (p.url ? `went to ${shortUrl(p.url)}` : p.action === "back" || p.action === "forward" ? `went ${p.action}` : "reloaded the page") : lowerFirst(res?.note);
     pushFeed(tabId, p.agent, line);
@@ -1789,9 +1906,10 @@ async function runCall(method, p) {
     case "openTab": {
       if (p.openerTabId != null) await requireShared(p.openerTabId);
       const t = await api.tabs.create({ url: p.url, active: true, openerTabId: p.openerTabId });
-      state.shared.set(t.id, { by: "agent", since: Date.now(), mode: p.openerTabId != null ? state.shared.get(p.openerTabId)?.mode || "full" : "full" });
+      state.shared.set(t.id, { by: "agent", since: Date.now(), agent: p.agent, mode: p.openerTabId != null ? state.shared.get(p.openerTabId)?.mode || "full" : "full" });
       await persist();
       setBadge(t.id, true);
+      if (p.openerTabId == null || state.shared.get(p.openerTabId)?.by === "agent") await groupTab(t.id, p.agent);
       await attachCdp(t.id);
       await waitForLoad(t.id);
       await ensureContent(t.id).catch(() => {});
@@ -1835,6 +1953,12 @@ async function runCall(method, p) {
       return startSession(p);
     case "endSession":
       return endSession(p);
+    case "answerDialog":
+      return answerDialog(tabId, p);
+    case "savePdf":
+      return savePdf(tabId, p);
+    case "emulate":
+      return emulate(tabId, p);
     case "closeTab":
       await api.tabs.remove(tabId);
       return {};
@@ -1849,7 +1973,7 @@ async function runCall(method, p) {
     case "screenshot":
       return screenshot(tabId, p.maxSide);
     case "find":
-      return findElement(tabId, p);
+      return acrossNavigation(tabId, () => findElement(tabId, p));
     case "clickAt":
       if (state.cdp.has(tabId)) {
         const pt = await toContent(tabId, { cmd: "pointAt", x: p.x, y: p.y, toX: p.toX, toY: p.toY });
@@ -1908,11 +2032,15 @@ async function runCall(method, p) {
 
   // Everything else (and the fallbacks above) runs in the content script.
   if (tabId == null) throw new Error(`Unknown method ${method}`);
+  if (method === "waitFor") return waitAcross(tabId, p);
   if (method === "snapshot") {
-    await prepareFrames(tabId);
-    const res = await toContent(tabId, { cmd: "snapshot", ...p });
-    return { text: await stitch(tabId, res.text) };
+    return acrossNavigation(tabId, async () => {
+      await prepareFrames(tabId);
+      const res = await toContent(tabId, { cmd: "snapshot", ...p });
+      return { text: await stitch(tabId, res.text) };
+    });
   }
+  if (method === "readText" && !String(p.ref || "").startsWith("f")) return acrossNavigation(tabId, () => toContent(tabId, { cmd: "readText", ...p }));
   if (method === "fill") {
     // Fields can live in different frames.
     const groups = new Map();
@@ -1928,7 +2056,7 @@ async function runCall(method, p) {
   }
   const fr = splitRef(p.ref);
   const res = await toContent(tabId, { cmd: method, ...p, ref: fr.ref }, true, fr.frameId);
-  if (!["readText", "waitFor", "mediaRead", "find"].includes(method)) await settle(tabId);
+  if (!["readText", "waitFor", "mediaRead", "find", "tables"].includes(method)) await settle(tabId);
   return res;
 }
 
@@ -1952,6 +2080,258 @@ async function findElement(tabId, p) {
     }
   }
   throw last;
+}
+
+// ---------------------------------------------------------------- dialogs
+// alert, confirm, prompt and "Leave site?" that an agent's action opens.
+// With the debugger Tether sees each one and answers it with
+// Page.handleJavaScriptDialog: alerts get OK, and a confirm or prompt stays
+// open for the agent (answer_dialog) unless the action said how to answer or
+// the user set a rule for the site. "Leave site?" keeps the agent on the page
+// unless it said to leave. Without the debugger (Firefox) a page-world hook
+// answers them as they are asked, since the page waits for the value; it only
+// does so during an agent's action, so the user's own dialogs are untouched.
+
+const DIALOG_ACTIONS = new Set(["click", "clickAt", "hover", "type", "fill", "select", "press", "drag", "navigate", "scroll", "upload"]);
+const DIALOG_FREE = new Set(["answerDialog", "screenshot", "waitUser", "network", "networkDetail", "console", "cookies", "downloads", "closeTab"]);
+const DIALOG_AFTER_MS = 1500; // a dialog this soon after an action counts as the action's
+const DIALOG_RISKY = /\b(buy|pay|payment|purchase|checkout|order|send|post|publish|delete|remove|erase|destroy|discard|trash|transfer|withdraw|donate|subscribe|unsubscribe|book|reserve|approve|deactivate|close (my |your |this )?account|cancel|merge|deploy|archive|block|unfollow|share|upgrade|downgrade|renew|overwrite|replace|permanently)\b/i;
+const openDialogs = new Map(); // tabId -> { type, message, defaultPrompt, url, allowed }
+const dialogWaiters = new Map(); // tabId -> Set(resolve)
+const dialogLater = new Map(); // tabId -> notes for dialogs answered after an action returned
+const acting = new Map(); // tabId -> { p, count } while an agent action runs
+const lastAct = new Map(); // tabId -> { p, at } when the last action ended
+
+const quoteMsg = (m) => `“${String(m || "").replace(/\s+/g, " ").trim().slice(0, 300)}”`;
+const DIALOG_NAME = { alert: "an alert", confirm: "a confirm box", prompt: "a prompt", beforeunload: "a “Leave site?” box" };
+
+function dialogOpenNote(d) {
+  if (d.type === "beforeunload") return `The page is showing a “Leave site?” box (it may have unsaved changes). Answer it with answer_dialog: accept true leaves the page, false stays.`;
+  return `The page is showing ${DIALOG_NAME[d.type] || "a dialog"}: ${quoteMsg(d.message)}. Nothing else works on this tab until it is answered: call answer_dialog with accept true (OK) or false (Cancel)${d.type === "prompt" ? ", and text for what to type" : ""}.`;
+}
+
+function answeredNote(d, c, by = "Tether") {
+  if (d.type === "alert") return `The page showed an alert: ${quoteMsg(d.message)}. ${by} pressed OK.`;
+  if (d.type === "beforeunload") return c.accept ? "The page warned about leaving; Tether left anyway." : `The page warned that leaving may lose unsaved changes, so Tether stayed. To leave anyway, repeat with ${c.via === "navigate" ? "leave: true" : 'dialog: "accept"'}.`;
+  const ans = !c.accept ? "Cancel" : d.type === "prompt" ? `OK with ${quoteMsg(c.text ?? d.defaultPrompt ?? "")}` : "OK";
+  return `The page asked ${quoteMsg(d.message)} (${DIALOG_NAME[d.type]}). ${by} answered ${ans}${c.why ? ` ${c.why}` : ""}.`;
+}
+
+async function siteDialogRule(tabId) {
+  const tab = await api.tabs.get(tabId).catch(() => null);
+  const { siteDialogs: map = {} } = await api.storage.local.get("siteDialogs");
+  return map[hostOf(tab?.url || "")] || null;
+}
+
+async function setSiteDialogs(host, value) {
+  const { siteDialogs: map = {} } = await api.storage.local.get("siteDialogs");
+  if (value === "accept" || value === "dismiss") map[host] = value;
+  else delete map[host];
+  await api.storage.local.set({ siteDialogs: map });
+}
+
+// True when accepting this message needs the user: it reads as deleting,
+// paying or sending, the user didn't already allow the action that opened it,
+// and the site isn't one where Tether never asks.
+async function needsUser(tabId, message, allowed) {
+  if (allowed || state.bypass || !DIALOG_RISKY.test(message || "")) return false;
+  const tab = await api.tabs.get(tabId).catch(() => null);
+  return (await siteAsk(hostOf(tab?.url || ""))) !== "never";
+}
+
+// How to answer, or null to leave it open for the agent.
+async function dialogChoice(tabId, d, p) {
+  if (d.type === "alert") return { accept: true };
+  const asked = d.type === "beforeunload" ? (p.leave ? "accept" : p.dialog) : p.dialog;
+  if (asked) {
+    const accept = asked === "accept";
+    if (accept && d.type !== "beforeunload" && (await needsUser(tabId, d.message, d.allowed || p.userAllowed))) return null;
+    return { accept, text: p.dialogText };
+  }
+  const rule = await siteDialogRule(tabId);
+  if (rule && !(rule === "accept" && d.type === "beforeunload")) return { accept: rule === "accept", why: "(the rule you set for this site)" };
+  if (d.type === "beforeunload") return { accept: false, via: p.url || p.action ? "navigate" : "" };
+  return null;
+}
+
+async function cdpAnswer(tabId, c) {
+  openDialogs.delete(tabId);
+  await cdp(tabId, "Page.handleJavaScriptDialog", { accept: !!c.accept, ...(c.text != null ? { promptText: String(c.text) } : {}) });
+}
+
+function onDialogOpened(tabId, p) {
+  const run = acting.get(tabId);
+  const recent = lastAct.get(tabId);
+  const d = { type: p.type, message: p.message || "", defaultPrompt: p.defaultPrompt, url: p.url, allowed: !!(run?.p.userAllowed || (recent && recent.p.userAllowed)) };
+  openDialogs.set(tabId, d);
+  const ws = dialogWaiters.get(tabId);
+  if (ws?.size) { for (const w of ws) w(d); return; }
+  // Opened just after an action returned (a timer, a slow handler): answer it
+  // the same way and report it with the next result. Otherwise it is the
+  // user's, or waits for answer_dialog.
+  if (!run && recent && Date.now() - recent.at < DIALOG_AFTER_MS) {
+    dialogChoice(tabId, d, recent.p).then(async (c) => {
+      if (!c || openDialogs.get(tabId) !== d) return;
+      await cdpAnswer(tabId, c).catch(() => {});
+      dialogLater.set(tabId, [...(dialogLater.get(tabId) || []), answeredNote(d, c)]);
+    });
+  }
+}
+
+function nextDialog(tabId) {
+  let w;
+  const pr = new Promise((r) => (w = r));
+  const set = dialogWaiters.get(tabId) || new Set();
+  set.add(w);
+  dialogWaiters.set(tabId, set);
+  return { pr, off: () => set.delete(w) };
+}
+
+// Runs an action and deals with the dialogs it opens. Returns the action's
+// result with a line per dialog added to its note.
+async function withDialogs(tabId, p, fn) {
+  const run = acting.get(tabId) || { p, count: 0 };
+  run.count++;
+  acting.set(tabId, run);
+  const notes = [...(dialogLater.get(tabId) || [])];
+  dialogLater.delete(tabId);
+  const hooked = !state.cdp.has(tabId);
+  if (hooked) await pageDialogs(tabId, "arm", { until: Date.now() + 10 * 60000, answer: p.leave ? "accept" : p.dialog, text: p.dialogText, rule: await siteDialogRule(tabId), risky: !(await needsUser(tabId, "delete", p.userAllowed)) ? null : DIALOG_RISKY.source });
+  let res;
+  try {
+    if (hooked && p.url && !p.leave) {
+      // Firefox would stop at "Leave site?" and wait for a person.
+      const warns = await pageDialogs(tabId, "warns");
+      if (warns) throw new Error('This page has unsaved changes: leaving would show a “Leave site?” box. Call navigate again with leave: true to leave anyway.');
+    }
+    if (hooked && p.leave) await pageDialogs(tabId, "leave");
+    const work = Promise.resolve().then(fn).then((v) => ({ v }), (e) => ({ e }));
+    for (;;) {
+      const nd = nextDialog(tabId);
+      const pending = openDialogs.get(tabId);
+      const r = pending ? { d: pending } : await Promise.race([work, nd.pr.then((d) => ({ d }))]);
+      nd.off();
+      if (!r.d) {
+        if (r.e) throw r.e;
+        res = r.v;
+        break;
+      }
+      const c = await dialogChoice(tabId, r.d, p);
+      if (!c) {
+        // Left open: the action's own call waits behind it, so return now.
+        notes.push(dialogOpenNote(r.d));
+        work.catch(() => {});
+        res = { note: "" };
+        break;
+      }
+      await cdpAnswer(tabId, c).catch(() => {});
+      notes.push(answeredNote(r.d, { ...c, via: p.url || p.action ? "navigate" : "" }));
+    }
+  } finally {
+    if (--run.count <= 0) acting.delete(tabId);
+    lastAct.set(tabId, { p, at: Date.now() });
+    if (hooked) {
+      const log = await pageDialogs(tabId, "take", { until: Date.now() + DIALOG_AFTER_MS }).catch(() => null);
+      for (const d of log || []) notes.push(hookNote(d));
+    }
+  }
+  if (!notes.length) return res;
+  return { ...res, note: [res?.note, ...notes].filter(Boolean).join("\n") };
+}
+
+async function answerDialog(tabId, p) {
+  if (state.shared.get(tabId)?.mode === "read") throw new Error(READ_ONLY_NOTE);
+  const d = openDialogs.get(tabId);
+  if (!d) throw new Error(state.cdp.has(tabId) ? "No dialog is open on this tab." : `No dialog is waiting. Here Tether answers dialogs while the action runs (the action's result says how); to answer one differently, repeat the action with dialog: "accept" or "dismiss".`);
+  if (p.accept && d.type !== "beforeunload" && (await needsUser(tabId, d.message, d.allowed))) {
+    throw new Error(`${quoteMsg(d.message)} reads as deleting, paying or sending, so the user answers it: ask them in chat to press OK or Cancel in the box on the page, then carry on.`);
+  }
+  const c = { accept: !!p.accept, text: p.text };
+  await cdpAnswer(tabId, c);
+  pushFeed(tabId, p.agent, d.type === "alert" ? "closed an alert" : `answered ${c.accept ? "OK" : "Cancel"} to ${quoteMsg(d.message)}`);
+  return withDialogs(tabId, p, async () => {
+    await settle(tabId);
+    return { note: answeredNote(d, c, "You") };
+  });
+}
+
+function hookNote(d) {
+  if (d.type === "alert") return answeredNote(d, { accept: true });
+  if (d.type === "beforeunload") return "The page warned about leaving; Tether left anyway.";
+  const c = { accept: d.accept, text: d.text };
+  if (d.held) c.why = "because it reads as deleting, paying or sending and the user hasn't allowed that; ask the user to do this step themselves";
+  else if (!d.accept && !d.asked) c.why = `because the page needs the answer at once here. To answer OK, repeat the action with dialog: "accept"${d.type === "prompt" ? " and dialog_text" : ""}`;
+  return answeredNote(d, c);
+}
+
+// Talks to the page-world hook (Firefox, and Chromium without the debugger).
+async function pageDialogs(tabId, action, opts = {}) {
+  try {
+    const [r] = await api.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: "MAIN", func: dialogCall, args: [action, opts] });
+    return r?.result;
+  } catch {
+    return null;
+  }
+}
+
+function dialogCall(action, opts) {
+  const h = window[Symbol.for("tether.dialogs")];
+  if (!h) return null;
+  return h[action](opts);
+}
+
+// Runs in the page, next to the console hook. Outside an agent's action every
+// call goes straight to the browser's own dialog.
+function dialogHook() {
+  const mark = Symbol.for("tether.dialogs");
+  if (window[mark]) return;
+  const real = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
+  const st = { until: 0, answer: null, text: null, rule: null, risky: null, leave: false, log: [] };
+  const on = () => Date.now() < st.until;
+  const decide = (type, message, def) => {
+    let accept = (st.answer || st.rule) === "accept";
+    const held = accept && st.answer && !st.rule && st.risky && new RegExp(st.risky, "i").test(String(message));
+    if (held) accept = false;
+    const text = type === "prompt" && accept ? String(st.text ?? def ?? "") : null;
+    st.log.push({ type, message: String(message ?? "").slice(0, 500), accept, text, asked: !!(st.answer || st.rule), held: !!held, defaultPrompt: def });
+    if (st.log.length > 20) st.log.shift();
+    return { accept, text };
+  };
+  const wrap = (name, fn) => {
+    const f = { [name](...args) { return on() ? fn(...args) : real[name].apply(window, args); } }[name];
+    Object.defineProperty(f, "toString", { value: () => `function ${name}() { [native code] }` });
+    return f;
+  };
+  window.alert = wrap("alert", (m) => { st.log.push({ type: "alert", message: String(m ?? "").slice(0, 500), accept: true }); });
+  window.confirm = wrap("confirm", (m) => decide("confirm", m).accept);
+  window.prompt = wrap("prompt", (m, d) => decide("prompt", m, d).text);
+  Object.defineProperty(window, mark, {
+    value: {
+      arm(o) { Object.assign(st, { until: o.until, answer: o.answer || null, text: o.text ?? null, rule: o.rule || null, risky: o.risky || null }); return true; },
+      take(o) { st.until = Math.min(st.until, o.until); return st.log.splice(0); },
+      // The page's beforeunload listeners still run, but can't hold the page:
+      // preventDefault and returnValue do nothing on that event from now on.
+      leave() {
+        if (st.leave) return true;
+        st.leave = true;
+        window.onbeforeunload = null;
+        const pd = Event.prototype.preventDefault;
+        Event.prototype.preventDefault = function preventDefault() { if (this.type !== "beforeunload") return pd.call(this); };
+        for (const proto of [window.BeforeUnloadEvent?.prototype, Event.prototype]) {
+          const d = proto && Object.getOwnPropertyDescriptor(proto, "returnValue");
+          if (!d?.set) continue;
+          Object.defineProperty(proto, "returnValue", { configurable: true, enumerable: d.enumerable, get() { return d.get.call(this); }, set(v) { if (this.type !== "beforeunload") d.set.call(this, v); } });
+        }
+        return true;
+      },
+      warns() {
+        const e = document.createEvent("BeforeUnloadEvent");
+        e.initEvent("beforeunload", false, true);
+        window.dispatchEvent(e);
+        return e.defaultPrevented || (typeof e.returnValue === "string" && e.returnValue !== "");
+      },
+    },
+  });
 }
 
 // ---------------------------------------------------------------- uploads
@@ -2252,7 +2632,18 @@ async function pageUploadFn(action, marker, files, opts) {
 const dragWaiters = new Map(); // tabId -> resolve(drag data)
 const dragPath = (x, y, toX, toY, n) => Array.from({ length: n }, (_, i) => ({ x: x + ((toX - x) * (i + 1)) / n, y: y + ((toY - y) * (i + 1)) / n }));
 
+// With touch emulated, a finger: touch events, which the page turns into
+// pointer and click events itself.
+async function touchDrag(tabId, x, y, toX, toY) {
+  const touch = (type, pts) => cdp(tabId, "Input.dispatchTouchEvent", { type, touchPoints: pts });
+  await touch("touchStart", [{ x, y }]);
+  await sleep(150);
+  for (const p of dragPath(x, y, toX, toY, 18)) { await touch("touchMove", [{ x: p.x, y: p.y }]); await sleep(16); }
+  await touch("touchEnd", []);
+}
+
 async function cdpDrag(tabId, x, y, toX, toY) {
+  if (emulating.get(tabId)?.touch) return touchDrag(tabId, x, y, toX, toY);
   const move = (p, buttons = 1) => cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y, button: "left", buttons });
   let intercepted = null;
   // Pressing on selected text drags the text instead of the element, and a
@@ -2383,6 +2774,14 @@ async function pageDragFn(marker, position) {
 }
 
 async function cdpMouse(tabId, x, y, clicks) {
+  if (clicks && emulating.get(tabId)?.touch) {
+    for (let i = 0; i < clicks; i++) {
+      await cdp(tabId, "Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      await cdp(tabId, "Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      if (i + 1 < clicks) await sleep(80);
+    }
+    return;
+  }
   await cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   if (!clicks) return;
   for (let i = 1; i <= clicks; i++) {
@@ -2468,6 +2867,196 @@ async function sized(tabId, data, maxSide) {
     out.viewport = await toContent(tabId, { cmd: "viewport" });
   } catch {}
   return out;
+}
+
+// ---------------------------------------------------------------- emulation
+// A phone or tablet, a slow or offline network, dark mode, a location: all
+// through the debugger, so Chromium with Real input only. It lasts until
+// reset, or until the debugger lets go of the tab (end of the session).
+
+const DEVICES = {
+  "iPhone 15": { width: 393, height: 852, scale: 3, mobile: true, touch: true, ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPhone" },
+  "Pixel 8": { width: 412, height: 915, scale: 2.625, mobile: true, touch: true, ua: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36", platform: "Linux armv8l" },
+  iPad: { width: 820, height: 1180, scale: 2, mobile: true, touch: true, ua: "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPad" },
+  laptop: { width: 1280, height: 800, scale: 1, mobile: false, touch: false },
+};
+const NETWORKS = {
+  offline: { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0, label: "offline" },
+  "slow-3g": { offline: false, latency: 2000, downloadThroughput: 50000, uploadThroughput: 50000, label: "slow 3G" },
+  "fast-3g": { offline: false, latency: 560, downloadThroughput: 180000, uploadThroughput: 84000, label: "fast 3G" },
+  "4g": { offline: false, latency: 170, downloadThroughput: 1125000, uploadThroughput: 1125000, label: "4G" },
+};
+const emulating = new Map(); // tabId -> { device, network, dark, location }
+
+async function emulate(tabId, p) {
+  if (!state.cdp.has(tabId)) throw new Error(HAS_CDP ? "Emulating a device or network needs Real input on in Tether's settings, which lets Tether use the browser's debugger on shared tabs." : "Emulating a device or network works in Chrome and Edge only.");
+  const cur = emulating.get(tabId) || {};
+  const notes = [];
+  if (p.reset) {
+    await cdp(tabId, "Emulation.clearDeviceMetricsOverride").catch(() => {});
+    await cdp(tabId, "Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
+    await cdp(tabId, "Emulation.setEmitTouchEventsForMouse", { enabled: false }).catch(() => {});
+    await cdp(tabId, "Emulation.setUserAgentOverride", { userAgent: "" }).catch(() => {});
+    await cdp(tabId, "Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }).catch(() => {});
+    await cdp(tabId, "Emulation.clearGeolocationOverride").catch(() => {});
+    await cdp(tabId, "Emulation.setEmulatedMedia", { media: "", features: [] }).catch(() => {});
+    emulating.delete(tabId);
+    broadcast();
+    return { note: `Back to normal: the tab's own size, network and settings.${cur.ua ? " Reload so the site sees the real browser again." : ""}` };
+  }
+  const dev = p.device ? DEVICES[p.device] : null;
+  if (p.device && !dev) throw new Error(`Unknown device “${p.device}”. Use one of: ${Object.keys(DEVICES).join(", ")}, or give width and height.`);
+  if (dev || p.width || p.height || p.scale != null || p.mobile != null) {
+    const m = { width: p.width ?? dev?.width ?? cur.width ?? 390, height: p.height ?? dev?.height ?? cur.height ?? 844, deviceScaleFactor: p.scale ?? dev?.scale ?? cur.scale ?? 2, mobile: p.mobile ?? dev?.mobile ?? cur.mobile ?? true };
+    await cdp(tabId, "Emulation.setDeviceMetricsOverride", { ...m, screenWidth: m.width, screenHeight: m.height });
+    Object.assign(cur, { width: m.width, height: m.height, scale: m.deviceScaleFactor, mobile: m.mobile, device: p.device || (dev ? cur.device : `${m.width}x${m.height}`) });
+    const touch = p.touch ?? dev?.touch ?? m.mobile;
+    await cdp(tabId, "Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: touch ? 5 : 1 });
+    cur.touch = touch;
+  } else if (p.touch != null) {
+    await cdp(tabId, "Emulation.setTouchEmulationEnabled", { enabled: p.touch, maxTouchPoints: p.touch ? 5 : 1 });
+    cur.touch = p.touch;
+  }
+  const ua = p.userAgent ?? dev?.ua;
+  if (ua) {
+    await cdp(tabId, "Emulation.setUserAgentOverride", { userAgent: ua, ...(dev?.platform && !p.userAgent ? { platform: dev.platform } : {}) });
+    cur.ua = ua;
+    notes.push("Reload the page (navigate with action reload) so the site sees the new browser from its first request.");
+  }
+  if (p.network) {
+    const n = typeof p.network === "string" ? NETWORKS[p.network] : { offline: false, latency: p.network.latency ?? 0, downloadThroughput: ((p.network.down_kbps ?? -8) * 1000) / 8, uploadThroughput: ((p.network.up_kbps ?? -8) * 1000) / 8, label: `${p.network.latency ?? 0} ms, ${p.network.down_kbps ?? "any"} kbps down` };
+    if (p.network === "none") {
+      await cdp(tabId, "Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      delete cur.network;
+    } else {
+      if (!n) throw new Error(`Unknown network “${p.network}”. Use offline, slow-3g, fast-3g, 4g or none, or { latency, down_kbps, up_kbps }.`);
+      const { label, ...cond } = n;
+      await cdp(tabId, "Network.emulateNetworkConditions", cond);
+      cur.network = label;
+    }
+  }
+  if (p.location) {
+    await cdp(tabId, "Emulation.setGeolocationOverride", { latitude: p.location.lat, longitude: p.location.lon, accuracy: 25 });
+    cur.location = `${p.location.lat}, ${p.location.lon}`;
+    notes.push("The site still needs permission to read the location: if the browser asks, hand the tab to the user with wait_for_user to press Allow.");
+  }
+  if (p.dark != null) {
+    await cdp(tabId, "Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: p.dark ? "dark" : "light" }] });
+    cur.dark = p.dark;
+  }
+  emulating.set(tabId, cur);
+  broadcast();
+  return { note: `${emulationLine(cur)}.${notes.length ? " " + notes.join(" ") : ""}` };
+}
+
+function emulationLine(e) {
+  if (!e) return "";
+  const parts = [];
+  if (e.device) parts.push(`${e.device}${e.width ? ` (${e.width}x${e.height}${e.touch ? ", touch" : ""})` : ""}`);
+  else if (e.touch) parts.push("touch");
+  if (e.network) parts.push(e.network === "offline" ? "offline" : `${e.network} network`);
+  if (e.dark != null) parts.push(e.dark ? "dark mode" : "light mode");
+  if (e.location) parts.push(`location ${e.location}`);
+  if (e.ua && !e.device) parts.push("another user agent");
+  return parts.length ? `Emulating ${parts.join(", ")}` : "Not emulating anything";
+}
+
+// ---------------------------------------------------------------- PDF
+// Chromium with the debugger prints the page (real text, selectable).
+// Firefox can only open its own Save as PDF dialog, which a person answers.
+// The image way works everywhere: page-sized screenshots that the host puts
+// into a PDF, with no dialog but no selectable text either.
+
+const PDF_MAX_PAGES = 40;
+const PDF_CHUNK = 1 << 20; // IO.read size
+
+async function savePdf(tabId, p) {
+  if (!p.asImage && state.cdp.has(tabId)) {
+    await toContent(tabId, { cmd: "pill", hidden: true }).catch(() => {});
+    try {
+      const { stream } = await cdp(tabId, "Page.printToPDF", {
+        transferMode: "ReturnAsStream",
+        printBackground: p.background !== false,
+        landscape: !!p.landscape,
+        preferCSSPageSize: true,
+        ...(p.pageRanges ? { pageRanges: String(p.pageRanges) } : {}),
+      });
+      const chunks = [];
+      for (;;) {
+        const r = await cdp(tabId, "IO.read", { handle: stream, size: PDF_CHUNK });
+        if (r.data) chunks.push(r.base64Encoded ? r.data : btoa(unescape(encodeURIComponent(r.data))));
+        if (r.eof) break;
+      }
+      await cdp(tabId, "IO.close", { handle: stream }).catch(() => {});
+      return { kind: "print", chunks };
+    } catch (e) {
+      if (/page range/i.test(e.message || "")) throw new Error(`Chrome refused the page range “${p.pageRanges}”. Use a form like "1-3, 5".`);
+      throw e;
+    } finally {
+      toContent(tabId, { cmd: "pill", hidden: false }).catch(() => {});
+    }
+  }
+  if (!p.asImage && IS_FIREFOX && api.tabs.saveAsPDF) {
+    const t = await api.tabs.update(tabId, { active: true });
+    await api.windows.update(t.windowId, { focused: true }).catch(() => {});
+    const status = await api.tabs.saveAsPDF({ toFileName: p.filename || undefined, orientation: p.landscape ? 1 : 0, shrinkToFit: true, showBackgroundColors: p.background !== false, showBackgroundImages: p.background !== false });
+    return { kind: "dialog", status };
+  }
+  return { kind: "images", images: await pageImages(tabId), fallback: !p.asImage };
+}
+
+// The whole page as JPEGs about one A4 page tall each.
+async function pageImages(tabId) {
+  const [{ result: m }] = await api.scripting.executeScript({ target: { tabId }, func: () => ({ w: innerWidth, h: innerHeight, sh: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0), y: scrollY, x: scrollX }) });
+  const pageH = Math.round(m.w * 1.414);
+  const total = Math.min(m.sh, pageH * PDF_MAX_PAGES);
+  const out = [];
+  await toContent(tabId, { cmd: "pill", hidden: true }).catch(() => {});
+  try {
+    if (state.cdp.has(tabId)) {
+      const r = await cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 82, captureBeyondViewport: true, clip: { x: 0, y: 0, width: m.w, height: total, scale: 1 } });
+      const bmp = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + r.data)).blob());
+      const k = bmp.width / m.w;
+      for (let y = 0; y < total; y += pageH) out.push(await crop(bmp, 0, y * k, bmp.width, Math.min(pageH, total - y) * k));
+      return out;
+    }
+    if (IS_FIREFOX) {
+      for (let y = 0; y < total; y += pageH) {
+        const url = await api.tabs.captureTab(tabId, { format: "jpeg", quality: 82, rect: { x: 0, y, width: m.w, height: Math.min(pageH, total - y) } });
+        out.push(await jpegInfo(url.split(",")[1]));
+      }
+      return out;
+    }
+    // Chromium without the debugger: scroll and capture the visible part.
+    const t = await api.tabs.update(tabId, { active: true });
+    await api.windows.update(t.windowId, { focused: true }).catch(() => {});
+    const scrollTo = (y) => api.scripting.executeScript({ target: { tabId }, func: (yy) => { window.scrollTo(0, yy); return scrollY; }, args: [y] }).then(([r]) => r.result);
+    for (let y = 0; y < total; y += m.h) {
+      const at = await scrollTo(y);
+      await sleep(550); // captureVisibleTab allows two calls a second
+      const url = await api.tabs.captureVisibleTab(t.windowId, { format: "jpeg", quality: 82 });
+      const bmp = await createImageBitmap(await (await fetch(url)).blob());
+      const k = bmp.width / m.w;
+      const skip = (y - at) * k; // the last screen can't scroll as far as asked
+      out.push(await crop(bmp, 0, Math.max(0, skip), bmp.width, Math.min(m.h, total - y) * k));
+    }
+    await scrollTo(m.y);
+    return out;
+  } finally {
+    toContent(tabId, { cmd: "pill", hidden: false }).catch(() => {});
+  }
+}
+
+async function crop(bmp, x, y, w, h) {
+  const c = new OffscreenCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+  c.getContext("2d").drawImage(bmp, x, y, w, h, 0, 0, c.width, c.height);
+  const blob = await c.convertToBlob({ type: "image/jpeg", quality: 0.82 });
+  return { data: bytesToDataUrl(await blob.arrayBuffer(), "image/jpeg").split(",")[1], width: c.width, height: c.height };
+}
+
+async function jpegInfo(data) {
+  const bmp = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + data)).blob());
+  return { data, width: bmp.width, height: bmp.height };
 }
 
 // Runs code in the page's own world. Chromium uses the debugger (it ignores
@@ -2737,9 +3326,10 @@ async function popupState(tabId) {
     agents: state.agents,
     browserHasDebugger: HAS_CDP,
     userScripts: state.userScripts,
-    tab: tab && { id: tab.id, title: tab.title, url: tab.url, favIconUrl: tab.favIconUrl, shareable: shareable(tab.url), shared: state.shared.has(tab.id), paused: state.paused.get(tab.id) || null, by: state.shared.get(tab.id)?.by, mode: state.shared.get(tab.id)?.mode || "full", confirming: publicConfirm(state.confirming.get(tab.id)), cdp: state.cdp.has(tab.id), activity: state.activity.get(tab.id) },
+    tab: tab && { id: tab.id, title: tab.title, url: tab.url, favIconUrl: tab.favIconUrl, shareable: shareable(tab.url), shared: state.shared.has(tab.id), emulating: emulating.has(tab.id) ? emulationLine(emulating.get(tab.id)) : "", paused: state.paused.get(tab.id) || null, by: state.shared.get(tab.id)?.by, mode: state.shared.get(tab.id)?.mode || "full", confirming: publicConfirm(state.confirming.get(tab.id)), cdp: state.cdp.has(tab.id), activity: state.activity.get(tab.id) },
     siteAsk: tab ? await siteAsk(hostOf(tab.url)) : "risky",
     siteUploads: tab ? await uploadsAllowed(hostOf(tab.url)) : false,
+    siteDialogs: tab ? (await api.storage.local.get("siteDialogs")).siteDialogs?.[hostOf(tab.url)] || "" : "",
     hasPanel: !!(api.sidePanel || api.sidebarAction),
     others: (await tabList()).filter((t) => t.id !== tabId).map((t) => ({ ...t, activity: state.activity.get(t.id) })),
     scripts: tab ? scriptsFor(tab.url).map(({ id, name, description, run }) => ({ id, name, description, run, on: !state.disabledScripts.has(id) })) : [],
@@ -2795,6 +3385,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true };
       case "setSiteUploads":
         await setUploadsAllowed(msg.host, !!msg.value);
+        broadcast();
+        return { ok: true };
+      case "setSiteDialogs":
+        await setSiteDialogs(msg.host, msg.value);
         broadcast();
         return { ok: true };
       case "setSiteAsk":
@@ -2875,6 +3469,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (w) w(!!msg.allow);
         return { ok: true };
       }
+      case "tabGroupsGranted":
+        // Chrome may not give a permission granted now to the running worker.
+        if (!api.tabGroups?.update) setTimeout(() => api.runtime.reload(), 300);
+        else for (const [k, gid] of agentGroups) nameGroup(gid, k.split(":").slice(1).join(":"));
+        return { ok: true, reload: !api.tabGroups?.update };
       case "setSettings": {
         const patch = {};
         if ("key" in msg) patch.key = String(msg.key).trim();

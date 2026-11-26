@@ -11,14 +11,15 @@ The tools come from the `tether` MCP server (in Claude Code they are named `mcp_
 
 ## Tools load when you need them
 
-You start with the everyday tools: tabs and sessions, `snapshot`, `read_text`, the actions, `screenshot`, `run_js`, `click_at`. The rest are in groups that stay out of your context until you call `load_tools` with the group's name:
+You start with the everyday tools: tabs and sessions, `snapshot`, `read_text`, the actions, `answer_dialog`, `extract_table`, `screenshot`, `run_js`, `click_at`. The rest are in groups that stay out of your context until you call `load_tools` with the group's name:
 
 | Group | What it holds |
 | --- | --- |
 | `devtools` | `network_requests`, `network_request`, `console_messages`, `cookies` |
-| `media` | `list_media`, `save_media`, `video_frame`, `wait_for_download`, `download_file`, `list_downloads` |
+| `media` | `list_media`, `save_media`, `video_frame`, `wait_for_download`, `download_file`, `list_downloads`, `save_pdf` |
 | `watchers` | `save_watcher`, `list_watchers`, `run_watcher`, `delete_watcher` |
 | `customize` | styles (`apply_css`, `save_style`, ...), userscripts (`save_script`, `run_script`, ...), `get_requests`, `resolve_request` |
+| `testing` | `emulate`: a phone or tablet, a slow or offline network, dark mode, a location (Chrome and Edge) |
 | `sites` | `site_list`, `site_map`, `site_sessions`, `site_notes`, and flows (`save_flow`, `run_flow`, `list_flows`, `delete_flow`) |
 
 `load_tools` returns each tool's description and arguments, and the tools join your tool list. If your client doesn't show them, call them through `call_tool` with `name` and `arguments`. When a section below uses a tool you don't have, load its group first. Tether also tells you in a tool result when a group is worth loading: when the user sends a change request, or when the site you are on has saved flows.
@@ -52,13 +53,24 @@ Only call `request_bypass` (access to every tab) when the task really needs tabs
 
 More tools:
 - `wait_for` text to appear or disappear after something slow (search results, a save, a toast). Prefer it to fixed waits.
-- `read_text` for long content: articles, tables, results. It's cheaper than reading a big outline.
+- `read_text` for long content: articles and results. It's cheaper than reading a big outline.
+- `extract_table` when you need rows: an order history, invoices, search results, a price list, any table. Call it without `ref` to see the tables and lists on the page, then with the `ref` of the one you want. `format` is `markdown` (default), `csv` or `json`. For a list that loads more as you scroll, pass `scroll_to_end: true`. Over 200 rows go to a file and you get its path. Prefer it to reading rows out of the outline or `read_text`.
+- `wait_for` keeps waiting when the page navigates (a form that submits and lands on a new page), so wait for text on the page you expect to end on.
 - `screenshot` when layout or visuals matter, or the outline isn't enough (canvas apps, charts, image-heavy pages). Don't screenshot after every step.
 - `click_at` for what the outline can't name: a canvas app (a design tool, a spreadsheet grid, a map, a game), a custom-drawn control, a spot in a chart. Take a `screenshot` with `max_side: 1280` first, then pass `x` and `y` as pixels in that image. `to_x` and `to_y` turn it into a drag. Use `click` with a ref whenever the element is in the outline: refs don't miss.
 - `upload_file` puts files from this computer into the page without a file dialog. Point `ref` at what the user would use: the Upload or Attach button, a `drop area` line, a chat box (the files are pasted), or a `file input` line. Don't go looking for a hidden input, and never click an upload button with `click`: that opens a dialog only the user can close. If the button opens a menu ("From computer", "From Drive"), the result shows it; call `upload_file` again on the menu item. `paths` take absolute paths, `~`, `%USERPROFILE%`, a wildcard in the file name (`~/Downloads/invoice-*.pdf`), a folder, or `download:<id>` from `list_downloads`. Call it without `ref` to see which files match, newest first, before uploading. A wrong path returns files with a similar name. Keys, `.env` files, `~/.ssh` and browser profiles are refused.
 - `drag` moves one element onto another: a card to a column, an item in a list (`position: "before"` or `"after"` to reorder), a file into a folder. Items with `draggable="true"` have `draggable` lines in the outline. A target with no ref, like a column, can be given by its visible text (`to: "Done"`).
 - `run_js` to read data the outline doesn't show or call the page's own APIs. The value of the last expression comes back. Prefer the normal tools for clicking and typing so the user sees what happens.
-- `navigate` (url, back, forward, reload), `open_tab`, `close_tab`.
+- `navigate` (url, back, forward, reload), `open_tab`, `close_tab`. If the page has unsaved changes, `navigate` stays and says so; pass `leave: true` only when losing them is fine.
+
+## Pop-up dialogs
+
+Alerts, confirm boxes and prompts that your action opens are reported in its result.
+
+- Alerts get OK by themselves.
+- In Chrome and Edge a confirm box or prompt stays open. Answer it with `answer_dialog` (`accept: true` for OK, false for Cancel, `text` for a prompt). Until you do, other calls on the tab fail with the dialog's text.
+- In Firefox Tether answers Cancel during the action and says so. If OK was right, repeat the action with `dialog: "accept"` (and `dialog_text` for a prompt). You can pass `dialog` up front when you know a click asks "Are you sure?".
+- A confirm box about deleting, paying or sending isn't accepted on your word unless the user allowed the click that opened it. If Tether says the user answers it, ask them in chat.
 
 Cross-origin iframes (payment forms, embedded Google Forms, widgets) are part of the outline. Their refs look like `[f12.e5]` and work in every tool.
 
@@ -79,6 +91,11 @@ These tools are in the `media` group.
 - After clicking something that downloads (an invoice, a CSV export, a PDF), call `wait_for_download` right away. It returns the file's path on disk. `download_file` fetches a URL on a shared site with the user's cookies.
 - `list_media` lists images, video, audio, canvases, background images and the HLS/DASH streams the page loaded, each with an id like `m3`. `save_media` saves one to `~/.tether/media/<site>/`. Streams need the video to have started playing so they appear in the list; a video whose source is a MediaSource `blob:` has no file, so save its stream entry instead.
 - `video_frame` returns the frame a video is showing.
+- `save_pdf` saves the page (a receipt, a statement, an article) as a PDF in Downloads and returns its path, ready for `upload_file`. Chrome and Edge print it with real text. Firefox opens its own Save dialog for the user; tell them to press Save, or pass `as_image: true` to skip the dialog (the PDF is then pictures of the page).
+
+## Testing a site on a phone or a slow network
+
+`emulate` is in the `testing` group and works in Chrome and Edge with Real input on. `device` is "iPhone 15", "Pixel 8", "iPad" or "laptop", or give `width` and `height`. Reload after setting a device so the site sees the phone from its first request. `network` is `offline`, `slow-3g`, `fast-3g`, `4g` or `none`; `dark` switches the colour scheme; `location` sets coordinates, though the site still asks the user for permission. Clicks become taps while touch is on, and screenshots and `click_at` work at the emulated size. Call it with `reset: true` when you're done. It can't change the time zone or language.
 
 ## Watching a page for the user
 
@@ -114,6 +131,7 @@ A flow is a task on a site saved as steps: open this URL, type into this field, 
 - After you finish a task the user is likely to ask for again (a weekly export, filing an expense, paying a bill), offer to save it with `save_flow`. Write the steps from what you did: each names its element by `selector` plus `role` and `name`, so it is still found if the selector goes stale. For an element inside an embedded frame from another site (its refs look like `f12.e5`), add `frame` with part of that frame's address; for one inside a shadow root, `scope` lists the host elements' selectors. Both are optional: without them the page is searched, then its frames. Put `{{name}}` wherever a value changes between runs and describe it in `inputs`.
 - To build one from what the user did themselves, `site_sessions` with `as_flow: true` turns a recording into draft steps. Drop the steps that aren't part of the task and swap the changing values for placeholders.
 - Never put a password, card number or code in a flow. Use an `ask_user` step with a message; the tab is handed to the user at that point.
+- A `pdf` step saves the page as a PDF (`value` is the file name), and `dialog` on a click or press step answers the confirm box it opens.
 - Steps run as real clicks and typing. A step that buys, sends or deletes still waits for the user's Allow, and a read-only or paused tab still refuses.
 - `run_flow` may return part way: the flow is long, or it is waiting for the user. The result says which `from_step` to call it with next. If a step fails because the site changed, finish from the page it returns, then fix the flow with `save_flow` under the same name.
 
@@ -165,6 +183,10 @@ Files are standard `.user.js` userscripts and `.user.css` UserCSS, so they also 
 | …security policy blocks run_js | Firefox: reload the tab once and retry. Chromium: the user turned off real input in Tether settings |
 | … timed out | The page is slow or stuck. `screenshot` to see why |
 | The user paused this tab | `wait_for_user` without a message |
+| The page is showing a confirm box / a prompt | `answer_dialog` |
+| …reads as deleting, paying or sending, so the user answers it | Ask the user in chat to press OK or Cancel |
+| This page has unsaved changes | Save first, or `navigate` with `leave: true` |
+| The page navigated while Tether was using it | `snapshot` to read the new page |
 | The user hasn't answered yet | Repeat the same call to keep waiting for Allow |
 | The user declined | Don't retry; ask in chat |
 | The user shared this tab read only | Read only; ask them for full control if you need to act |
