@@ -12,6 +12,7 @@
 // a temporary Tether home, so a Tether you have installed is never touched.
 // Run: npm run build && node test/firefox.mjs
 // TETHER_FIREFOX=<path> uses another Firefox-based browser (Zen, LibreWolf).
+// TETHER_TEST_PORT=<port> moves the test's own hub off 47894.
 import http from "node:http";
 import os from "node:os";
 import fs from "node:fs";
@@ -24,7 +25,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const root = path.resolve(import.meta.dirname, "..");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tether-fx-"));
-const PORT = 47894;
+const PORT = Number(process.env.TETHER_TEST_PORT) || 47894;
 const env = { ...process.env, TETHER_DOWNLOADS: path.join(home, "pdf-out"), TETHER_HOME: home, TETHER_PORT: String(PORT) };
 const win = process.platform === "win32";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -148,8 +149,8 @@ const opts = new firefox.Options().addArguments("-headless").windowSize({ width:
 if (process.env.TETHER_FIREFOX) opts.setBinary(process.env.TETHER_FIREFOX);
 // A fixed address for the extension's pages, so the test can open them.
 opts.setPreference("extensions.webextensions.uuids", JSON.stringify({ "tether@udaysinh.me": UUID }));
-// Optional permissions (user scripts) are granted on the click that asks,
-// without the doorhanger a test can't reach.
+// Optional permissions (user scripts, tab groups) are granted on the click
+// that asks, without the doorhanger a test can't reach.
 opts.setPreference("extensions.webextOptionalPermissionPrompts", false);
 opts.setPreference("browser.download.folderList", 2);
 opts.setPreference("browser.download.dir", downloads);
@@ -467,6 +468,41 @@ try {
   ok(/Closed 1 agent window/.test(t.text), "end_session reports the window closed");
   await wait(800);
   ok(!(await call("list_tabs")).text.includes(mine) && !(await driver.getAllWindowHandles()).includes(prompt), "and the agent's window is gone");
+
+  // ---- tab groups: the settings link "Name groups after the agent"
+  // The click a user makes, through permissions.request (granted with no
+  // doorhanger by the pref above) to the background naming the groups.
+  {
+    const bg = "const bg = b.extension.getBackgroundPage();";
+    const groupOf = (u) => inExt("return (await b.tabs.query({})).find((x) => x.url === args[0])?.groupId ?? -1;", u);
+    const groupInfo = (g) => inExt(`${bg} const x = await bg.browser.tabGroups.get(args[0]); return x.title + ' ' + x.color;`, g);
+    const close = (u) => inExt("const t = (await b.tabs.query({})).find((x) => x.url === args[0]); if (t) await b.tabs.remove(t.id);", u);
+    // The group is named after the agent's name for itself (this client says claude-code).
+    const want = `Claude Code ${await inExt(`${bg} return bg.groupColor('Claude Code');`)}`;
+    await call("open_tab", { url: site + "/?grouped" });
+    await wait(500);
+    const early = await groupOf(site + "/?grouped");
+    ok(early !== -1 && !(await inExt("return b.permissions.contains({ permissions: ['tabGroups'] });")), `an agent's tab goes in a tab group before tab groups are allowed (${early})`);
+    await driver.switchTo().window(ctl);
+    await driver.navigate().refresh();
+    await wait(500);
+    await driver.findElement(By.id("nameGroups")).click();
+    await wait(1500);
+    ok(await inExt("return b.permissions.contains({ permissions: ['tabGroups'] });"), "clicking Name groups after the agent in settings grants tabGroups");
+    const named = await groupInfo(early);
+    ok(named === want, `the agent's group that existed before is named after it, in its colour (${named})`);
+    ok(/named after it/.test(await driver.findElement(By.id("groupsNote")).getText()), "the settings say groups are named");
+    await close(site + "/?grouped");
+    await wait(300);
+    await call("open_tab", { url: site + "/?grouped-again" });
+    await wait(500);
+    const later = await groupOf(site + "/?grouped-again");
+    const info = later === -1 ? "no group" : await groupInfo(later);
+    ok(later !== -1 && later !== early && info === want, `a group made after the grant is named too (${info})`);
+    await close(site + "/?grouped-again");
+    await wait(300);
+    await driver.switchTo().window(pageHandle);
+  }
 
   // ---- stopping
   await msg({ type: "unshare", tabId });

@@ -354,7 +354,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
       const r = await hub.callTab(handle, "tables", { ref: a.ref, scrollToEnd: a.scroll_to_end, maxRows: a.max_rows ?? 5000 }, a.scroll_to_end ? 240000 : 45000);
       if (!a.ref) {
         if (!r.found?.length) return text("No tables or lists of similar items on this page. read_text gets its text.");
-        return text(`Found on the page (pass a ref to read one):\n${r.found.map((f) => `  ${f.ref} ${f.kind}${f.name ? ` “${f.name}”` : ""}: ${f.rows} row${f.rows === 1 ? "" : "s"}; ${f.columns.join(", ")}${f.columnsOf ? ` (${f.columnsShown} of ${f.columnsOf} columns drawn)` : ""}`).join("\n")}`);
+        return text(`Found on the page (pass a ref to read one):\n${r.found.map((f) => `  ${f.ref} ${f.kind}${f.name ? ` “${f.name}”` : ""}: ${f.rows} row${f.rows === 1 ? "" : "s"}; ${f.columns.join(", ")}${f.columnsOf ? ` (${f.columnsShown} of ${f.columnsOf} columns drawn${f.sideways ? "; scroll_to_end reads them all" : ""})` : ""}`).join("\n")}`);
       }
       const what = tableSummary(r);
       if (r.rows.length > INLINE_ROWS) {

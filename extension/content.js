@@ -1037,22 +1037,46 @@
   // The row elements of an ARIA grid. One holding other rows is a wrapper
   // (react-virtualized's Table gives its scroll content role="row").
   const ariaRows = (el) => [...el.querySelectorAll('[role="row"]')].filter((r) => r.closest(TABLE_SEL) === el && !r.querySelector('[role="row"]'));
+  // The cells of one row element.
+  const cellsIn = (r) => (r.tagName === "TR" ? [...r.cells] : [...r.querySelectorAll('[role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"]')].filter((c) => c.closest('[role="row"]') === r));
 
   // A grid that says it has more columns (aria-colcount) than it drew has
   // left out the ones off screen: d.of says how many there are.
   function tableData(el) {
     if (el.tagName === "TABLE") {
       const groups = rowGroups([...el.rows].filter((r) => r.closest("table") === el));
-      const { grid, kinds } = matrix(groups, (g) => groupCells(g, (tr) => [...tr.cells]));
+      const { grid, kinds } = matrix(groups, (g) => groupCells(g, cellsIn));
       const inHead = groups.map((g) => g[0].parentElement?.tagName === "THEAD");
       return gridToData(grid, kinds, inHead, groups);
     }
     const groups = rowGroups(ariaRows(el));
-    const { grid, kinds } = matrix(groups, (g) => groupCells(g, (r) => [...r.querySelectorAll('[role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"]')].filter((c) => c.closest('[role="row"]') === r)));
+    const { grid, kinds } = matrix(groups, (g) => groupCells(g, cellsIn));
     const d = gridToData(grid, kinds, null, groups);
     const of = Number(el.getAttribute("aria-colcount"));
     if (of > d.shown) d.of = of;
     return d;
+  }
+
+  // What scrolls a grid sideways, when it can be read whole that way: every
+  // data row carries its row number and every cell its aria-colindex, so the
+  // cells drawn at each sideways position can be put back in their row and
+  // column. The element that scrolls most of the cells, or null.
+  function sideScroller(rowsEls) {
+    const body = rowsEls.filter((r) => !headRow(cellsIn(r)));
+    if (!body.length || body.some((r) => !Number.isFinite(Number(rowNumOf(r) ?? NaN)))) return null;
+    const cells = body.flatMap(cellsIn);
+    if (!cells.length || cells.some((c) => !colNum(c))) return null;
+    const count = new Map(), checked = new Map();
+    for (const c of cells.slice(0, 200)) {
+      for (let cur = c.parentElement; cur && cur !== document.body && cur !== document.documentElement; cur = cur.parentElement) {
+        let yes = checked.get(cur);
+        if (yes === undefined) checked.set(cur, (yes = cur.scrollWidth > cur.clientWidth + 4 && /(auto|scroll|hidden)/.test(getComputedStyle(cur).overflowX)));
+        if (yes) { count.set(cur, (count.get(cur) || 0) + 1); break; }
+      }
+    }
+    let best = null;
+    for (const [s, n] of count) if (!best || n > count.get(best)) best = s;
+    return best;
   }
 
   const sig = (el) => el.tagName + "." + [...el.classList].filter((c) => !/\d/.test(c)).sort().join(".");
@@ -1075,9 +1099,11 @@
     return best.length >= 3 && best.length >= kids.length * 0.6 ? best : null;
   }
 
-  // The children of el that repeat and show some text, or null.
+  // The children of el that repeat and show some text, or null. One that
+  // isn't drawn (display: none, as a list that keeps spare row elements
+  // does) doesn't count: its innerText is then all its text, shown or not.
   function repeating(el, group = repeatGroup(el)) {
-    const shown = group?.filter((k) => squash(k.innerText));
+    const shown = group?.filter((k) => (k.getClientRects().length || getComputedStyle(k).display === "contents") && squash(k.innerText));
     return shown?.length >= 3 ? shown : null;
   }
 
@@ -1229,7 +1255,7 @@
   async function tables({ ref, maxRows = 5000, scrollToEnd, budgetMs }) {
     if (!ref) {
       const found = findTables().slice(0, 15);
-      return { found: found.map((f) => ({ ref: refFor(f.el), kind: f.kind, name: tableName(f.el), rows: f.data.rows.length, columns: f.data.columns.slice(0, 12), ...(f.data.of && { columnsOf: f.data.of, columnsShown: f.data.shown }) })) };
+      return { found: found.map((f) => ({ ref: refFor(f.el), kind: f.kind, name: tableName(f.el), rows: f.data.rows.length, columns: f.data.columns.slice(0, 12), ...(f.data.of && { columnsOf: f.data.of, columnsShown: f.data.shown, ...(sideScroller(rowEls(f.el, f.kind)) && { sideways: true }) }) })) };
     }
     let el = byRef(ref);
     const asTable = tableOf(el);
@@ -1246,11 +1272,12 @@
     }
     const kind = el.matches(TABLE_SEL) ? "table" : "list";
     const read = () => (kind === "table" ? tableData(el) : listData(el));
-    // A grid that drew only some of its columns says how many it has.
-    const cols = (d) => (d.of ? { columnsOf: d.of, columnsShown: d.shown } : {});
+    // A grid that drew only some of its columns says how many it has, and
+    // whether scroll_to_end can read the others by scrolling it sideways.
+    const cols = (d, plain) => (d.of ? { columnsOf: d.of, columnsShown: d.shown, ...(plain && sideScroller(rowEls(el, kind)) && { sideways: true }) } : {});
     if (!scrollToEnd) {
       const d = read();
-      return { columns: d.columns, rows: d.rows.slice(0, maxRows), total: d.rows.length, kind, name: tableName(el), url: location.href, ...cols(d) };
+      return { columns: d.columns, rows: d.rows.slice(0, maxRows), total: d.rows.length, kind, name: tableName(el), url: location.href, ...cols(d, true) };
     }
     // Scroll through the list and merge what comes in. A virtualised list
     // keeps only the rows near the screen, so each step moves the last row
@@ -1284,64 +1311,248 @@
     // 1. a row number the page sets (aria-rowindex, AG Grid's row-index,
     //    data-rowindex, aria-posinset, data-index), when every row of the
     //    first read has one and no two share it;
-    // 2. the same element still showing the same text (a list that appends
-    //    keeps its elements, even if something above them changes height);
+    // 2. the element read in the step before, still attached and showing
+    //    the same text, that moved with the rows around it: by nothing, or
+    //    by the same amount as the other rows still there while the
+    //    content's height changed (something above them grew or shrank).
+    //    A list that appends keeps its elements; a virtualised list that
+    //    reuses an element for another row moves it on its own, or moves
+    //    all of them while the height stays the same;
     // 3. where the row sits in the scrolled content, with its text (a
-    //    virtualised list draws a row again at the same place).
+    //    virtualised list draws a row again at the same place). Places are
+    //    counted from where the rows were at the start, so content above
+    //    that grew or shrank doesn't put two rows in one place.
     // Rows with a number come back in number order.
     const known = new Set(), had = new WeakMap();
-    let numAttr;
+    let numAttr, step = 0, lastH = null, shift = 0, gone = new WeakSet();
     const pickNum = (els) => {
       const firsts = els.map((g) => g?.[0]);
       if (firsts.length < 2 || firsts.some((r) => !r)) return null;
       return ROW_NUM_ATTRS.find((a) => { const vs = firsts.map((r) => r.getAttribute(a)); return vs.every((v) => v != null && v !== "") && new Set(vs).size === vs.length; }) || null;
     };
-    const keyOf = (g, text) => {
+    // Row elements taken out of the page between two reads.
+    const noteGone = (ms) => { for (const m of ms) for (const n of m.removedNodes) gone.add(n); };
+    const watch = new MutationObserver(noteGone);
+    const detached = (r) => { for (let c = r; c && c !== el; c = c.parentElement) if (gone.has(c)) return true; return false; };
+    // Once per read, before keyOf: where each row element is, and how far
+    // the ones read in the step before moved.
+    const placeOf = (r) => { const b = r.getBoundingClientRect(); return { y: b.top + box.scrollTop - boxTop(), x: b.left + box.scrollLeft - boxLeft() }; };
+    const placeRows = (els, texts) => {
+      noteGone(watch.takeRecords());
+      step++;
+      const at = new Map(), moves = [], H = box.scrollHeight;
+      // Numbered rows don't need their places.
+      if (numAttr) return { at, common: 0, resized: false };
+      els.forEach((g, i) => {
+        const r = g?.[0];
+        if (!r || at.has(r)) return;
+        const p = placeOf(r);
+        at.set(r, p);
+        const was = had.get(r);
+        if (was?.step === step - 1 && was.text === texts[i] && !detached(r)) moves.push(p.y - was.y);
+      });
+      moves.sort((a, b) => a - b);
+      const common = moves.length ? moves[moves.length >> 1] : 0;
+      const resized = lastH != null && Math.abs(H - lastH) >= 1;
+      if (resized && Math.abs(common) >= 1) shift += common;
+      lastH = H;
+      return { at, common, resized };
+    };
+    const keyOf = (g, text, ctx) => {
       const r = g?.[0];
       if (!r) return "t" + text;
       const n = numAttr && r.getAttribute(numAttr);
       if (n != null && n !== "") return "n" + n;
-      const was = had.get(r);
-      if (was?.text === text) return was.key;
-      const b = r.getBoundingClientRect();
-      const key = `p${Math.round(b.top + box.scrollTop - boxTop())},${Math.round(b.left + box.scrollLeft - boxLeft())}\u0001${text}`;
-      had.set(r, { text, key });
+      const p = ctx.at.get(r) || placeOf(r), was = had.get(r);
+      let key = null;
+      if (was?.step === step - 1 && was.text === text && !detached(r)) {
+        const dy = p.y - was.y;
+        if (Math.abs(dy) < 1 || (ctx.resized && Math.abs(dy - ctx.common) < 1)) key = was.key;
+      }
+      key ||= `p${Math.round(p.y - shift)},${Math.round(p.x)}\u0001${text}`;
+      had.set(r, { text, key, y: p.y, step });
       return key;
     };
-    let columns = null, rows = [], idle = 0, cut = false;
-    let d = read();
-    while (rows.length < maxRows && idle < 3) {
-      if (!columns || d.columns.length > columns.length) columns = d.columns;
-      if (numAttr === undefined && d.rows.length) numAttr = pickNum(d.els || []);
-      let fresh = 0;
-      d.rows.forEach((r, i) => {
-        if (rows.length >= maxRows) return;
-        const k = keyOf(d.els?.[i], r.join("\u0001"));
-        if (known.has(k)) return;
-        known.add(k);
-        rows.push({ o: Object.fromEntries(d.columns.map((c, j) => [c, r[j]])), n: k[0] === "n" ? Number(k.slice(1)) : NaN });
-        fresh++;
+
+    // A grid that leaves out the columns off to the side (aria-colcount says
+    // it has more than it drew) and numbers its rows and cells is read whole:
+    // at each step it is scrolled sideways and the cells drawn at each place
+    // are put in their row by row number and their column by aria-colindex.
+    // Header cells come the same way, since a grid leaves those out too.
+    const d0 = read();
+    const side = kind === "table" && d0.of ? sideScroller(rowEls(el, kind)) : null;
+    const side0 = side?.scrollLeft || 0;
+    const wide = side && { of: d0.of, body: new Map(), head: new Map() };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const late = () => Date.now() - t0 > budget;
+    const blank = { t: "", href: "" };
+    // Reads every drawn cell into wide; returns the row numbers drawn.
+    const readWide = () => {
+      const nums = [];
+      rowEls(el, kind).forEach((r, i) => {
+        const cs = cellsIn(r);
+        if (!cs.length) return;
+        const head = headRow(cs), v = rowNumOf(r);
+        const key = head ? v ?? "h" + i : Number(v);
+        if (!head && !Number.isFinite(key)) return;
+        const map = head ? wide.head : wide.body;
+        let m = map.get(key);
+        if (!m) map.set(key, (m = new Map()));
+        if (!head) nums.push(key);
+        for (const c of cs) {
+          const x = colNum(c);
+          if (!x) continue;
+          const val = cellValue(c);
+          const span = head ? Math.max(1, Math.min(Number(c.getAttribute("aria-colspan") || c.colSpan) || 1, 50)) : 1;
+          for (let k = 0; k < span; k++) if (!m.has(x + k) || val.t || val.href) m.set(x + k, val);
+        }
       });
-      if (rows.length >= maxRows) break;
-      if (Date.now() - t0 > budget) { cut = true; break; }
-      // Nothing awaited since the read, so lastRow sees the rows just read.
-      const before = box.scrollTop, height = box.scrollHeight, mark = probe(), last = lastRow();
-      let next = last ? last.top : before + box.clientHeight;
-      // The list's end is on screen: go to the end, where more may load.
-      if (last && last.bottom < before + box.clientHeight - 2) next = box.scrollHeight;
-      go(Math.max(next, before + 40));
-      const w0 = Date.now();
-      let changed = false;
-      while (!changed && Date.now() - w0 < 1500) {
-        await new Promise((r) => setTimeout(r, 80));
-        changed = probe() !== mark || box.scrollHeight > height;
+      return nums;
+    };
+    const hasAll = (has) => { for (let x = 1; x <= wide.of; x++) if (!has(x)) return false; return true; };
+    const drawnAll = (nums) => nums.every((n) => hasAll((x) => wide.body.get(n).has(x))) && (!wide.head.size || hasAll((x) => [...wide.head.values()].some((m) => m.has(x))));
+    const sideProbe = () => rowEls(el, kind).map((r) => cellsIn(r).map(colNum).join(",")).join(";");
+    // A cell that doesn't move when the grid scrolls sideways: outside the
+    // scroller, or held in place with position: sticky.
+    const pinned = (c) => {
+      if (!side.contains(c)) return true;
+      for (let p = c; p && p !== side; p = p.parentElement) if (getComputedStyle(p).position === "sticky") return true;
+      return false;
+    };
+    // Where to scroll next. Going right, the drawn cells that cover the
+    // view without a gap from its left edge (past any pinned columns) were
+    // just read, so the edge moves to where they end; going left, the same
+    // from the right edge. Cells still drawn for an earlier position leave a
+    // gap at the edge: then it waits for the grid to draw.
+    const sideNext = async (dir) => {
+      for (let tries = 0; ; tries++) {
+        const sb = side.getBoundingClientRect(), L = sb.left + side.clientLeft, R = L + side.clientWidth;
+        let cells = [];
+        for (const g of rowGroups(rowEls(el, kind))) {
+          const cs = groupCells(g, cellsIn);
+          if (cs.length > cells.length && !headRow(cs)) cells = cs;
+        }
+        let padL = 0, padR = 0;
+        const moving = [];
+        for (const c of cells) {
+          const b = c.getBoundingClientRect();
+          if (!pinned(c)) moving.push(b);
+          else if (b.left + b.width / 2 < (L + R) / 2) padL = Math.max(padL, b.right - L);
+          else padR = Math.max(padR, R - b.left);
+        }
+        const half = side.clientWidth / 2;
+        const from = L + Math.min(Math.max(padL, 0), half), to = R - Math.min(Math.max(padR, 0), half);
+        let reach = dir > 0 ? from : to;
+        // A few pixels between cells (borders, spacing) aren't a gap.
+        if (dir > 0) for (const b of moving.sort((a, b) => a.left - b.left)) { if (b.right <= reach + 1) continue; if (b.left > reach + 4) break; reach = b.right; }
+        else for (const b of moving.sort((a, b) => b.right - a.right)) { if (b.left >= reach - 1) continue; if (b.right < reach - 4) break; reach = b.left; }
+        const by = Math.abs(reach - (dir > 0 ? from : to));
+        if (by >= 40 || tries) return side.scrollLeft + dir * Math.max(by, Math.min(40, to - from));
+        const mark = sideProbe();
+        for (const w0 = Date.now(); sideProbe() === mark && Date.now() - w0 < 600; ) await sleep(16);
+        readWide();
       }
-      d = read();
-      idle = fresh || changed ? 0 : idle + (box.scrollTop === before ? 2 : 1);
+    };
+    // Reads the cells at this step across the grid's width, going from the
+    // side it is at to the other. Stops once every column is in for the rows
+    // drawn. False when time ran out.
+    const sweep = async () => {
+      let nums = readWide();
+      const max = side.scrollWidth - side.clientWidth;
+      let dir = side.scrollLeft >= max - 1 ? -1 : 1;
+      // Started at one side: one way across is enough. In between: may turn once.
+      let turns = side.scrollLeft <= 1 || side.scrollLeft >= max - 1 ? 1 : 0;
+      for (;;) {
+        if (drawnAll(nums)) return true;
+        if (late()) return false;
+        const from = side.scrollLeft, next = await sideNext(dir), mark = sideProbe();
+        side.scrollLeft = next;
+        if (Math.abs(side.scrollLeft - from) < 1) {
+          if (turns++) break;
+          dir = -dir;
+          continue;
+        }
+        // As long as the grid takes to draw the new columns, at most 600 ms.
+        for (const w0 = Date.now(); sideProbe() === mark && Date.now() - w0 < 600; ) await sleep(16);
+        nums = readWide();
+      }
+      // Across the whole width and still short: give a slow grid a moment.
+      await sleep(100);
+      readWide();
+      return true;
+    };
+    // The merged cells as rows. When time ran out, rows read only in part
+    // are left out, unless no row is whole.
+    const wideResult = () => {
+      const xs = [...new Set([...wide.body.values()].flatMap((m) => [...m.keys()]))].sort((a, b) => a - b);
+      const heads = [...wide.head.values()];
+      const names = xs.map((x) => {
+        const parts = [];
+        for (const m of heads) { const t = m.get(x)?.t; if (t && parts[parts.length - 1] !== t) parts.push(t); }
+        return parts.join(" / ") || `col${x}`;
+      });
+      let nums = [...wide.body.keys()].sort((a, b) => a - b);
+      if (cut) {
+        const whole = nums.filter((n) => xs.every((x) => wide.body.get(n).has(x)));
+        if (whole.length) nums = whole;
+      }
+      const data = nums.map((n) => xs.map((x) => wide.body.get(n).get(x) || blank)).filter((r) => r.some((c) => c.t || c.href));
+      const out = withLinks(names, data);
+      const shown = xs.length;
+      return { columns: out.columns, rows: out.rows.slice(0, maxRows), total: out.rows.length, ...(wide.of > shown && { columnsOf: wide.of, columnsShown: shown, sideways: true }) };
+    };
+    let columns = null, rows = [], idle = 0, cut = false;
+    const count = () => (wide ? wide.body.size : rows.length);
+    let d = d0;
+    if (!wide) watch.observe(el, { childList: true, subtree: true });
+    try {
+      while (count() < maxRows && idle < 3) {
+        let fresh = 0;
+        if (wide) {
+          const n = wide.body.size;
+          if (!(await sweep())) cut = true;
+          fresh = wide.body.size - n;
+          if (cut) break;
+        } else {
+          if (!columns || d.columns.length > columns.length) columns = d.columns;
+          if (numAttr === undefined && d.rows.length) numAttr = pickNum(d.els || []);
+          const texts = d.rows.map((r) => r.join("\u0001"));
+          const ctx = placeRows(d.els || [], texts);
+          d.rows.forEach((r, i) => {
+            if (rows.length >= maxRows) return;
+            const k = keyOf(d.els?.[i], texts[i], ctx);
+            if (known.has(k)) return;
+            known.add(k);
+            rows.push({ o: Object.fromEntries(d.columns.map((c, j) => [c, r[j]])), n: k[0] === "n" ? Number(k.slice(1)) : NaN });            fresh++;
+          });
+          gone = new WeakSet();
+        }
+        if (count() >= maxRows) break;
+        if (late()) { cut = true; break; }
+        // Nothing awaited since the read, so lastRow sees the rows just read.
+        const before = box.scrollTop, height = box.scrollHeight, mark = probe(), last = lastRow();
+        let next = last ? last.top : before + box.clientHeight;
+        // The list's end is on screen: go to the end, where more may load.
+        if (last && last.bottom < before + box.clientHeight - 2) next = box.scrollHeight;
+        go(Math.max(next, before + 40));
+        const w0 = Date.now();
+        let changed = false;
+        while (!changed && Date.now() - w0 < 1500) {
+          await sleep(80);
+          changed = probe() !== mark || box.scrollHeight > height;
+        }
+        if (!wide) d = read();
+        idle = fresh || changed ? 0 : idle + (box.scrollTop === before ? 2 : 1);
+      }
+    } finally {
+      watch.disconnect();
+      if (side) side.scrollLeft = side0;
     }
+    const done = { kind, name: tableName(el), url: location.href, scrolled: true, ...(count() >= maxRows && { capped: true }), ...(cut && { cut: Math.max(1, Math.round((Date.now() - t0) / 1000)) }) };
+    if (wide) return { ...wideResult(), ...done };
     if (rows.every((r) => Number.isFinite(r.n))) rows.sort((a, b) => a.n - b.n);
     const out = rows.slice(0, maxRows).map(({ o }) => columns.map((c) => o[c] ?? ""));
-    return { columns, rows: out, total: rows.length, kind, name: tableName(el), url: location.href, scrolled: true, ...(rows.length >= maxRows && { capped: true }), ...(cut && { cut: Math.round((Date.now() - t0) / 1000) }), ...cols(d) };
+    return { columns, rows: out, total: rows.length, ...done, ...cols(d) };
   }
 
   // ---- uploads

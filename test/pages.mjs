@@ -27,6 +27,44 @@ const stockRows = Array.from({ length: 150 }, (_, i) => (i % 10 === 5 ? i - 1 : 
 const cellRows = Array.from({ length: 100 }, (_, i) => (i % 10 === 3 ? i - 1 : i)).map((i) => [`r${i}a`, `r${i}b`, `r${i}c`]);
 const dupeRows = Array.from({ length: 300 }, (_, i) => (i % 7 === 3 ? i - 1 : i)).map((i) => [`Order ${i}`, `$${i % 5}`]);
 const feedRows = Array.from({ length: 60 }, (_, i) => (i % 5 === 2 || i % 5 === 3 ? i - (i % 5) + 1 : i)).map((i) => [`Tea ${i}`, `${i % 3} cups`]);
+// A grid of 200 rows and 20 columns that draws only the rows and columns in
+// view; every 25th row is a copy of the one before.
+const wideCols = ["Account", ...Array.from({ length: 19 }, (_, c) => `M${c + 1}`)];
+const wideRows = Array.from({ length: 200 }, (_, i) => (i % 25 === 7 ? i - 1 : i)).map((i) => wideCols.map((_, c) => (c ? `${i}.${c}` : `Acct ${i}`)));
+// Rows that read the same next to each other and 12 rows apart, for lists
+// that reuse their row elements.
+const poolRows = Array.from({ length: 240 }, (_, i) => (i % 10 === 3 ? i - 1 : i)).map((i) => [`Tea ${i % 6}`, `${i % 4} cups`]);
+const shiftRows = Array.from({ length: 240 }, (_, i) => [`Tea ${Math.floor(i / 25) % 4}`, `${Math.floor(i / 50) % 2} cups`]);
+const growRows = Array.from({ length: 90 }, (_, i) => (i % 10 === 3 ? i - 1 : i)).map((i) => [`Chai ${i % 6}`, `${i % 4} cups`]);
+// A grid shaped like AG Grid's: only the rows and the columns in view are
+// drawn, header cells included; rows carry aria-rowindex, cells
+// aria-colindex; the first column is pinned with position: sticky and a
+// column under it isn't drawn. With slow, columns are drawn 150 ms after a
+// scroll.
+const widePage = (slow) => `<!doctype html><title>Wide</title><h1>Wide</h1>
+<div role="grid" aria-label="Ledger" aria-colcount="20" aria-rowcount="201">
+<div id="wv" style="height:270px;width:430px;overflow:auto"><div id="wc" style="position:relative;width:2000px;height:6030px"></div></div></div>
+<script>
+const W = ${JSON.stringify(wideRows)}, H = ${JSON.stringify(wideCols)}, wv = document.getElementById('wv'), wc = document.getElementById('wc');
+function wdraw() {
+  const a = Math.max(0, Math.floor(wv.scrollTop / 30) - 1), b = Math.min(W.length, Math.floor(wv.scrollTop / 30) + 10);
+  const c0 = Math.max(1, Math.floor((wv.scrollLeft + 100) / 100)), c1 = Math.min(19, Math.floor((wv.scrollLeft + wv.clientWidth - 1) / 100));
+  wc.textContent = '';
+  const row = (idx, top, role, val) => {
+    const r = document.createElement('div');
+    r.setAttribute('role', 'row');
+    r.setAttribute('aria-rowindex', idx);
+    r.style.cssText = top < 0 ? 'position:sticky;top:0;z-index:2;height:30px;width:2000px;background:#ddd' : 'position:absolute;left:0;top:' + top + 'px;height:30px;width:2000px';
+    const cell = (c) => { const d = document.createElement('div'); d.setAttribute('role', role); d.setAttribute('aria-colindex', c + 1); d.textContent = val(c); d.style.cssText = c ? 'position:absolute;top:0;width:100px;left:' + c * 100 + 'px' : 'position:sticky;left:0;width:100px;height:30px;z-index:1;background:#eee'; r.append(d); };
+    cell(0);
+    for (let c = c0; c <= c1; c++) cell(c);
+    wc.append(r);
+  };
+  row(1, -1, 'columnheader', (c) => H[c]);
+  for (let i = a; i < b; i++) row(i + 2, 30 + i * 30, 'gridcell', (c) => W[i][c]);
+}
+wdraw(); wv.addEventListener('scroll', () => (${slow} ? setTimeout(wdraw, 150) : wdraw()));
+</script>`;
 
 const pages = {
   "/": `<!doctype html><title>Start</title><h1>Start</h1><a href="/later">Go later</a>`,
@@ -116,6 +154,36 @@ ddraw(); dv.addEventListener('scroll', ddraw);
 const F = ${JSON.stringify(feedRows)}, df = document.getElementById('df'); let fn = 0;
 function fmore() { for (let i = 0; i < 15 && fn < F.length; i++, fn++) { const d = document.createElement('div'); d.className = 'frow'; d.style.height = '40px'; d.innerHTML = '<b class="tea">' + F[fn][0] + '</b> <i class="cups">' + F[fn][1] + '</i>'; df.append(d); } }
 fmore(); df.addEventListener('scroll', () => { if (df.scrollTop + df.clientHeight >= df.scrollHeight - 5) setTimeout(fmore, 100); });
+</script>`,
+  "/wide": widePage(false),
+  "/wideslow": widePage(true),
+  // Lists with no row numbers that reuse their row elements. Pool keeps 14
+  // elements and gives one whose row scrolled away to a row coming in;
+  // in Shift, element k always shows row first + k, so all of them move
+  // together; Grow appends rows while a banner above them grows and shrinks.
+  "/recycle": `<!doctype html><title>Recycle</title><h1>Recycle</h1>
+<h2>Pool</h2><div id="pv" style="height:240px;overflow:auto"><div id="pvi" style="position:relative;height:7200px"></div></div>
+<h2>Shift</h2><div id="sv" style="height:240px;overflow:auto"><div id="svi" style="height:7200px;box-sizing:border-box"></div></div>
+<h2>Grow</h2><div id="gv" style="height:200px;overflow:auto"><div id="gb" style="height:20px">News</div><div id="gl"></div></div>
+<script>
+const P = ${JSON.stringify(poolRows)}, S = ${JSON.stringify(shiftRows)}, G = ${JSON.stringify(growRows)};
+const fill = (d, r) => { d.innerHTML = '<span class="tea">' + r[0] + '</span> <span class="cups">' + r[1] + '</span>'; };
+const pv = document.getElementById('pv'), pvi = document.getElementById('pvi'), pool = [];
+for (let k = 0; k < 14; k++) { const d = document.createElement('div'); d.className = 'prow'; d.style.cssText = 'position:absolute;left:0;right:0;height:30px;display:none'; d.row = -1; pvi.append(d); pool.push(d); }
+function pdraw() {
+  const a = Math.max(0, Math.floor(pv.scrollTop / 30) - 1), b = Math.min(P.length, a + 12);
+  const free = pool.filter((d) => d.row < a || d.row >= b);
+  for (let i = a; i < b; i++) if (!pool.some((d) => d.row === i)) { const d = free.shift(); d.row = i; d.style.top = i * 30 + 'px'; d.style.display = ''; fill(d, P[i]); }
+  for (const d of free) { d.row = -1; d.style.display = 'none'; }
+}
+pdraw(); pv.addEventListener('scroll', pdraw);
+const sv = document.getElementById('sv'), svi = document.getElementById('svi'), sk = [];
+for (let k = 0; k < 12; k++) { const d = document.createElement('div'); d.className = 'srow'; d.style.height = '30px'; svi.append(d); sk.push(d); }
+function sdraw() { const a = Math.min(Math.max(0, Math.floor(sv.scrollTop / 30) - 1), S.length - 12); svi.style.paddingTop = a * 30 + 'px'; sk.forEach((d, k) => fill(d, S[a + k])); }
+sdraw(); sv.addEventListener('scroll', sdraw);
+const gv = document.getElementById('gv'), gb = document.getElementById('gb'), gl = document.getElementById('gl'); let gn = 0, big = false;
+function gmore() { for (let i = 0; i < 15 && gn < G.length; i++, gn++) { const d = document.createElement('div'); d.className = 'grow'; d.style.height = '30px'; fill(d, G[gn]); gl.append(d); } big = !big; gb.style.height = big ? '380px' : '20px'; }
+gmore(); gv.addEventListener('scroll', () => { if (gv.scrollTop + gv.clientHeight >= gv.scrollHeight - 5) setTimeout(gmore, 100); });
 </script>`,
   "/pagefeed": `<!doctype html><title>Page feed</title><h1>Page feed</h1><div id="pf"></div><footer style="height:300px">Footer</footer>
 <script>
@@ -460,6 +528,47 @@ try {
     t = await call("extract_table", { ref: tkref, format: "json" });
     ok(same(rowsOf(t), [["Opera", "Any"], ["Opera", "Any"], ["Ballet", "A1"]]), "without scrolling, identical table rows all come back");
 
+    // Lists that reuse their row elements, with no row numbers: a reused
+    // element showing another row that reads the same is a new row, and an
+    // element that moved with the rows around it (content above grew or
+    // shrank) is the same row.
+    await tab.goto(site + "/recycle");
+    await wait(300);
+    t = await call("extract_table");
+    const recycled = t;
+    for (const [name, want, how] of [["Pool", poolRows, "a pool of row elements given to new rows"], ["Shift", shiftRows,"row elements that all move to the next rows together"], ["Grow", growRows, "a list that appends while a banner above it grows and shrinks"]]) {
+      const r = refOf(recycled, new RegExp(`“${name}”`));
+      const a = rowsOf(await call("extract_table", { ref: r, scroll_to_end: true, format: "json" }));
+      const b = rowsOf(await call("extract_table", { ref: r, scroll_to_end: true, format: "json" }));
+      ok(same(a, want) && same(b, want), `${how}: identical rows kept, none doubled, the same on a second read (${a.length} and ${b.length} of ${want.length})`);
+    }
+
+    // A grid that draws only the rows and columns in view, AG Grid style.
+    const { tableSummary } = await import("../host/tables.js");
+    const keysOf = (t) => { const f = t.text.match(/^(.*\.json)$/m)?.[1]; try { return Object.keys((f ? JSON.parse(fs.readFileSync(f, "utf8")) : JSON.parse(t.text.slice(t.text.indexOf("["))))[0] || {}); } catch { return []; } };
+    await tab.goto(site + "/wide");
+    await wait(300);
+    t = await call("extract_table");
+    ok(/table “Ledger”: \d+ rows; Account, M\d+, [^\n]*\(\d+ of 20 columns drawn; scroll_to_end reads them all\)/.test(t.text), "the listing says a grid drew only some of its columns, and that scroll_to_end reads them");
+    const wref = refOf(t, /Ledger/);
+    t = await call("extract_table", { ref: wref, format: "json" });
+    ok(/Only \d+ of its 20 columns are here: the grid draws just the columns in view, and scroll_to_end reads them all/.test(t.text), "a plain read of it says scroll_to_end reads the other columns");
+    await ev("document.getElementById('wv').scrollLeft = 250; document.getElementById('wv').scrollTop = 900");
+    await wait(200);
+    const wt0 = Date.now();
+    t = await call("extract_table", { ref: wref, scroll_to_end: true, format: "json" });
+    got = rowsOf(t);
+    ok(same(got, wideRows) && keysOf(t).join() === wideCols.join() && /^table “Ledger”: 200 rows, after scrolling to the end$/m.test(t.text), `scroll_to_end reads every row and column of a grid that draws only those in view, headers too, copies kept (${got.length} rows, ${keysOf(t).length} columns in ${Date.now() - wt0} ms)`);
+    ok((await ev("document.getElementById('wv').scrollLeft")) === 250, "and puts the grid back where it was sideways");
+    await tab.goto(site + "/wideslow");
+    await wait(300);
+    t = await call("extract_table");
+    const sw2 = refOf(t, /Ledger/);
+    const short = await sw.evaluate(({ id, ref }) => chrome.tabs.sendMessage(id, { cmd: "tables", ref, scrollToEnd: true, maxRows: 5000, budgetMs: 400 }), { id: tabId, ref: sw2 });
+    ok(short.cut > 0 && short.columns.length < 20 && /cut short after \d+ s of scrolling[^\n]*\. Only \d+ of its 20 columns are here: time ran out while scrolling sideways/.test(tableSummary(short)), `out of time before any row was read across: the columns so far, and the summary says so (${short.columns?.length} columns; ${tableSummary(short)})`);
+    const part = await sw.evaluate(({ id, ref }) => chrome.tabs.sendMessage(id, { cmd: "tables", ref, scrollToEnd: true, maxRows: 5000, budgetMs: 3000 }), { id: tabId, ref: sw2 });
+    ok(part.cut > 0 && part.columns.length === 20 && part.rows.length > 5 && part.rows.length < 200 && part.rows.every((r, i) => r.join("|") === wideRows[i].join("|")) && !part.columnsOf, `out of time part way down: only rows read across in full come back (${part.rows?.length} rows, ${part.columns?.length} columns, cut ${part.cut}, first wrong row ${part.rows?.findIndex((r, i) => r.join("|") !== wideRows[i].join("|"))})`);
+
     await tab.goto(site + "/layout");
     await wait(300);
     t = await call("extract_table");
@@ -496,6 +605,7 @@ try {
       let i = await info();
       ok(i.w === 393 && i.touch && /iPhone/.test(i.ua), `the page sees a phone (${i.w}px, touch ${i.touch})`);
       ok(i.mobile === true && i.platform === "iOS", `navigator.userAgentData says a phone too (mobile ${i.mobile}, ${i.platform})`);
+      ok(i.ua === "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1", `iPhone 15 sends Safari 27.2's user agent, iOS frozen at 18_7 (${i.ua})`);
       const shot = await call("screenshot", { max_side: 1280 });
       const img = shot.r.content.find((c) => c.type === "image");
       ok(img && shot.r.content.length, "screenshots work while emulating");
@@ -520,7 +630,7 @@ try {
       await call("navigate", { action: "reload" });
       i = await info();
       const nav = await ev("({ platform: navigator.platform, touch: navigator.maxTouchPoints })");
-      ok(/^Mozilla\/5\.0 \(Macintosh; Intel Mac OS X 10_15_7\).*Version\/[\d.]+ Safari\/605\.1\.15$/.test(i.ua) && !/iPad|Mobile/.test(i.ua), `iPad sends the Mac user agent like real iPad Safari (${i.ua})`);
+      ok(i.ua === "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15", `iPad sends the Mac user agent like real iPad Safari 27.2 (${i.ua})`);
       ok(nav.platform === "MacIntel" && nav.touch === 5, `iPad: navigator.platform is MacIntel and maxTouchPoints is 5 (${nav.platform}, ${nav.touch})`);
       ok(i.mobile === false, `iPad: navigator.userAgentData.mobile is false (${i.mobile})`);
       ok(i.w === 820, `iPad: a page with a viewport tag lays out at the iPad's width (${i.w}px)`);
@@ -535,7 +645,9 @@ try {
       await call("emulate", { device: "Pixel 8" });
       await call("navigate", { action: "reload" });
       i = await info();
-      ok(i.mobile === true && i.platform === "Android" && /Pixel 8/.test(i.ua), `Pixel 8 says Android in userAgentData (${i.platform})`);
+      ok(i.mobile === true && i.platform === "Android" && i.ua === "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36", `Pixel 8 sends Chrome 158's reduced user agent and says Android in userAgentData (${i.platform})`);
+      const hints = await ev("navigator.userAgentData.getHighEntropyValues(['model', 'platformVersion']).then((h) => ({ model: h.model, version: h.platformVersion, brands: h.brands.map((b) => b.brand + ' ' + b.version).join(', '), platform: navigator.platform }))");
+      ok(hints.model === "Pixel 8" && hints.version === "17.0.0" && /Google Chrome 158/.test(hints.brands) && hints.platform === "Linux armv81", `Pixel 8: the model and Android 17 are in the client hints, as on a real phone (${hints.model}, ${hints.version}, ${hints.brands}, ${hints.platform})`);
       await sw.evaluate(async (id) => { await unshare(id); await share(id); }, tabId);
       await wait(1200);
       const left = await sw.evaluate((id) => emulating.has(id), tabId);
@@ -567,7 +679,8 @@ try {
 
     // With tabGroups allowed. Headless Chromium can't answer the permission
     // prompt, so a copy of the build lists it as a normal permission. The
-    // grant itself is checked by hand with test/tabgroups-grant.mjs.
+    // grant itself, the click through the browser's prompt, is checked by
+    // test/tabgroups-grant.mjs (part of npm test on Windows).
     const ext2 = path.join(home, "ext-tabgroups");
     fs.cpSync(ext, ext2, { recursive: true });
     const man = JSON.parse(fs.readFileSync(path.join(ext2, "manifest.json"), "utf8"));

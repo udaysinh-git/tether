@@ -1950,7 +1950,9 @@ async function runCall(method, p) {
       await attachCdp(t.id);
       await waitForLoad(t.id);
       await ensureContent(t.id).catch(() => {});
-      pushTabs();
+      // The host must know the tab before it gets this result, or its next
+      // call on the new handle finds no such tab.
+      await pushTabsNow();
       broadcast();
       return { id: t.id };
     }
@@ -2961,14 +2963,21 @@ async function sized(tabId, data, maxSide) {
 // through the debugger, so Chromium with Real input only. It lasts until
 // reset, or until the debugger lets go of the tab (end of the session).
 
+// Checked against what the real devices send in November 2026 (Safari 27.2,
+// Chrome 158 on Android 17).
 const DEVICES = {
-  "iPhone 15": { width: 393, height: 852, scale: 3, mobile: true, touch: true, ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPhone", meta: { brands: [], platform: "iOS", platformVersion: "17.5", architecture: "", model: "iPhone", mobile: true } },
-  "Pixel 8": { width: 412, height: 915, scale: 2.625, mobile: true, touch: true, ua: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36", platform: "Linux armv8l", meta: { brands: [{ brand: "Chromium", version: "126" }, { brand: "Google Chrome", version: "126" }, { brand: "Not/A)Brand", version: "8" }], platform: "Android", platformVersion: "14.0.0", architecture: "", model: "Pixel 8", mobile: true } },
+  // Safari since 26 keeps the iOS version in its user agent frozen at 18_7;
+  // the Version token is the real Safari version.
+  "iPhone 15": { width: 393, height: 852, scale: 3, mobile: true, touch: true, ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1", platform: "iPhone", meta: { brands: [], platform: "iOS", platformVersion: "18.7", architecture: "", model: "iPhone", mobile: true } },
+  // Chrome on Android sends a reduced user agent (Android 10, model K) and
+  // navigator.platform "Linux armv81"; the real Android version and model are
+  // only in the client hints. The brands are what Chrome 158 sends.
+  "Pixel 8": { width: 412, height: 915, scale: 2.625, mobile: true, touch: true, ua: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36", platform: "Linux armv81", meta: { brands: [{ brand: "Chromium", version: "158" }, { brand: "Not.A/Brand", version: "24" }, { brand: "Google Chrome", version: "158" }], platform: "Android", platformVersion: "17.0.0", architecture: "", model: "Pixel 8", mobile: true } },
   // Safari on an iPad asks for desktop sites by default: the Mac user agent and
   // platform, told apart from a Mac only by touch. It still honours the page's
   // viewport tag, which is what mobile: true does here. Safari has no client
   // hints; these say a Mac that isn't mobile.
-  iPad: { width: 820, height: 1180, scale: 2, mobile: true, touch: true, ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", platform: "MacIntel", meta: { brands: [], platform: "macOS", platformVersion: "10.15.7", architecture: "", model: "", mobile: false } },
+  iPad: { width: 820, height: 1180, scale: 2, mobile: true, touch: true, ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15", platform: "MacIntel", meta: { brands: [], platform: "macOS", platformVersion: "10.15.7", architecture: "", model: "", mobile: false } },
   laptop: { width: 1280, height: 800, scale: 1, mobile: false, touch: false },
 };
 const NETWORKS = {
