@@ -94,6 +94,9 @@ const fxPages = {
 <button onclick="window.p = prompt('Your name?', 'anon')">Prompt</button>
 <input aria-label="Draft" oninput="window.dirty = true">
 <script>addEventListener('beforeunload', (e) => { if (window.dirty) { e.preventDefault(); e.returnValue = ''; } });</script>`,
+  // Save posts the form; the next page says so with an alert while it loads.
+  "/fx-save": `<!doctype html><title>Edit</title><form method="post" action="/fx-saved"><input name="n" aria-label="Title" value="x"><button>Save</button></form>`,
+  "/fx-saved": `<!doctype html><title>Saved</title><script>alert('Saved the form')</script><h1>Done</h1>`,
 };
 const srv = http.createServer(handler).listen(0);
 const frameSrv = http.createServer(handler).listen(0);
@@ -377,14 +380,37 @@ try {
     ok(/answered Cancel/.test(t.text) && (await onPage("return window.c;")) === false, "a confirm gets Cancel, with how to accept");
     t = await call("click", { tab: handle, ref: ref("Check", s), dialog: "accept" });
     ok(/answered OK/.test(t.text) && (await onPage("return window.c;")) === true, "dialog: accept answers OK");
+    await msg({ type: "setSiteDialogs", host: siteHost, value: "dismiss" });
+    t = await call("click", { tab: handle, ref: ref("Check", s), dialog: "accept" });
+    await msg({ type: "setSiteDialogs", host: siteHost, value: "" });
+    ok(/answered Cancel \(the rule you set for this site\)/.test(t.text) && (await onPage("return window.c;")) === false, "the user's always Cancel rule wins over dialog: accept");
     t = await call("click", { tab: handle, ref: ref("Prompt", s), dialog: "accept", dialog_text: "Uday" });
     ok((await onPage("return window.p;")) === "Uday", "a prompt gets the agent's text");
     ok(await onPage("return window.confirm.toString().includes('native code');"), "the hook looks native to the page");
+    t = await call("run_js", { tab: handle, code: "alert('From code'); 7" });
+    ok(/^7$/m.test(t.text) && /alert: “From code”\. Tether pressed OK/.test(t.text), "run_js: an alert the code opens gets OK and is reported");
     await call("type", { tab: handle, ref: ref("Draft", s), text: "unsaved" });
     t = await call("navigate", { tab: handle, url: site + "/fx-later" });
     ok(t.r.isError && /unsaved changes/.test(t.text) && /leave: true/.test(t.text), "Firefox: leaving unsaved work stops first and says how to leave");
+    t = await call("navigate", { tab: handle, action: "reload" });
+    ok(t.r.isError && /unsaved changes/.test(t.text) && (await onPage("return window.dirty;")) === true, "reloading unsaved work stops the same way");
+    // leave: true to a download: the page stays, and after a moment its own
+    // "Leave site?" protection is back.
+    t = await call("navigate", { tab: handle, url: site + "/report.csv", leave: true });
+    await wait(5500);
+    const still = (await onPage("return location.pathname + ' ' + window.dirty;")) === "/fx-dialogs true";
+    t = await call("navigate", { tab: handle, url: site + "/fx-later" });
+    ok(still && t.r.isError && /unsaved changes/.test(t.text), "after leave: true to a download, the page that stayed warns again");
     t = await call("navigate", { tab: handle, url: site + "/fx-later", leave: true });
     ok(!t.r.isError && /Arrived/.test(t.text), "leave: true leaves without a Leave site? box");
+
+    // An alert on the page a click leads to, run while that page loads.
+    await call("navigate", { tab: handle, url: site + "/fx-save" });
+    s = (await call("snapshot", { tab: handle })).text;
+    t = await call("click", { tab: handle, ref: ref("Save", s) });
+    let realAlert = false;
+    try { await driver.switchTo().alert().accept(); realAlert = true; } catch {}
+    ok(!realAlert && /alert: “Saved the form”\. Tether pressed OK/.test(t.text) && /Done/.test(t.text), "an alert on the page the action led to is answered and reported");
     await call("navigate", { tab: handle, url: site });
     snap = (await call("snapshot", { tab: handle })).text;
   }

@@ -874,8 +874,25 @@
   // column after it.
 
   const TABLE_SEL = 'table, [role="table"], [role="grid"], [role="treegrid"]';
+  const LIST_SEL = "ul, ol, div, section, main, tbody, dl, [role=list], [role=feed]";
   const squash = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
   const absUrl = (h) => { try { return new URL(h, location.href).href; } catch { return h; } };
+
+  // A <table> used for layout: marked as such, or holding another table and
+  // no header cells or caption of its own (old pages built that way).
+  const layoutTable = (t) =>
+    t.tagName === "TABLE" &&
+    (/^(presentation|none)$/.test(t.getAttribute("role") || "") ||
+      (!!t.querySelector("table") && !t.caption && !t.tHead && ![...t.rows].some((r) => [...r.cells].some((c) => c.tagName === "TH"))));
+
+  // The data table el is in, skipping layout tables.
+  function tableOf(el) {
+    for (let t = el?.closest(TABLE_SEL); t; t = t.parentElement?.closest(TABLE_SEL)) if (!layoutTable(t)) return t;
+    return null;
+  }
+
+  // The name an icon or image gives itself.
+  const iconName = (el) => squash(el.getAttribute("alt") || el.getAttribute("aria-label") || el.getAttribute("title") || (el.tagName.toLowerCase() === "svg" ? el.querySelector("title")?.textContent : "") || "");
 
   function deepQuery(root, sel, out = []) {
     for (const el of root.querySelectorAll(sel)) out.push(el);
@@ -891,7 +908,8 @@
       else if (field.type === "checkbox" || field.type === "radio") t = field.checked ? "yes" : "no";
       else t = squash(field.value ?? "");
     }
-    if (!t) t = squash(cell.querySelector?.("img[alt], [aria-label], [title]")?.getAttribute("alt") || cell.querySelector?.("[aria-label]")?.getAttribute("aria-label") || cell.getAttribute?.("aria-label") || "");
+    if (!t) for (const i of cell.querySelectorAll?.("img[alt], [aria-label], [title], svg") || []) if ((t = iconName(i))) break;
+    if (!t && cell.getAttribute) t = iconName(cell);
     const links = cell.tagName === "A" && cell.href ? [cell] : [...(cell.querySelectorAll?.("a[href]") || [])];
     const href = links.length === 1 && !/^javascript:/i.test(links[0].getAttribute("href")) ? absUrl(links[0].getAttribute("href")) : "";
     return { t, href };
@@ -912,6 +930,10 @@
     return clip(el.getAttribute("aria-label") || (el.getAttribute("aria-labelledby") && nameOf(el)) || el.caption?.innerText || nearHeading(el) || "", 60);
   }
 
+  // A header row: column header cells, and maybe an empty corner cell.
+  const colHead = (c) => (c.tagName === "TH" && c.getAttribute("scope") !== "row") || /columnheader/.test(c.getAttribute("role") || "");
+  const headRow = (cells) => cells.some(colHead) && cells.every((c) => colHead(c) || (!/rowheader/.test(c.getAttribute("role") || "") && !squash(c.textContent) && !c.querySelector("img, svg, input, select, textarea")));
+
   // A matrix of cells, with rowspan and colspan expanded: a spanned row gets
   // the value again, a spanned column only in headers.
   function matrix(rows, cellsOf) {
@@ -920,7 +942,7 @@
       grid[y] ||= [];
       let x = 0;
       const cells = cellsOf(tr);
-      kinds[y] = cells.length && cells.every((c) => c.tagName === "TH" || /columnheader/.test(c.getAttribute("role") || "")) ? "head" : "body";
+      kinds[y] = headRow(cells) ? "head" : "body";
       for (const c of cells) {
         while (grid[y][x] !== undefined) x++;
         const v = cellValue(c);
@@ -982,16 +1004,46 @@
 
   const sig = (el) => el.tagName + "." + [...el.classList].filter((c) => !/\d/.test(c)).sort().join(".");
 
-  // The children of el that repeat, or null.
-  function repeating(el) {
+  // The children of el that share a structure, or null. Only looks at tags
+  // and classes, so it is cheap enough to run on every element.
+  function repeatGroup(el) {
+    if (el.childElementCount < 3) return null;
     const kids = [...el.children].filter((k) => !SKIP.has(k.tagName));
     if (kids.length < 3) return null;
     const by = new Map();
-    for (const k of kids) by.set(sig(k), [...(by.get(sig(k)) || []), k]);
-    const [best] = [...by.values()].sort((a, b) => b.length - a.length);
-    if (best.length < 3 || best.length < kids.length * 0.6) return null;
-    const shown = best.filter((k) => squash(k.innerText));
-    return shown.length >= 3 ? shown : null;
+    let best = null;
+    for (const k of kids) {
+      const s = sig(k);
+      let g = by.get(s);
+      if (!g) by.set(s, (g = []));
+      g.push(k);
+      if (!best || g.length > best.length) best = g;
+    }
+    return best.length >= 3 && best.length >= kids.length * 0.6 ? best : null;
+  }
+
+  // The children of el that repeat and show some text, or null.
+  function repeating(el, group = repeatGroup(el)) {
+    const shown = group?.filter((k) => squash(k.innerText));
+    return shown?.length >= 3 ? shown : null;
+  }
+
+  // A <dl> of terms and descriptions, read as two columns.
+  const isDl = (el) => el.tagName === "DL" && !!el.querySelector(":scope > dt, :scope > div > dt");
+  function dlData(el) {
+    const rows = [];
+    let lastDt = false;
+    for (const k of [...el.children].flatMap((k) => (k.tagName === "DIV" ? [...k.children] : [k]))) {
+      if (k.tagName !== "DT" && k.tagName !== "DD") continue;
+      const v = cellValue(k);
+      const r = rows[rows.length - 1];
+      if (k.tagName === "DT") {
+        if (lastDt && r) r[0] = { t: squash(`${r[0].t}, ${v.t}`), href: "" };
+        else rows.push([v, { t: "", href: "" }]);
+      } else if (r) r[1] = r[1].t ? { t: `${r[1].t}; ${v.t}`, href: "" } : v;
+      lastDt = k.tagName === "DT";
+    }
+    return withLinks(["term", "description"], rows.filter((r) => r[0].t || r[1].t));
   }
 
   // The text pieces of one list item, keyed by their path inside it.
@@ -1008,8 +1060,8 @@
         counts.set(p, n + 1);
         if (n) p += "#" + n;
         const own = squash([...k.childNodes].filter((c) => c.nodeType === 3).map((c) => c.textContent).join(" "));
-        const leaf = !k.children.length;
-        const text = leaf ? squash(k.innerText) || squash(k.getAttribute("alt") || k.getAttribute("aria-label") || "") : own;
+        const leaf = !k.children.length || k.tagName.toLowerCase() === "svg";
+        const text = leaf ? squash(k.innerText) || iconName(k) : own;
         const href = k.tagName === "A" && k.getAttribute("href") && !/^javascript:/i.test(k.getAttribute("href")) ? absUrl(k.getAttribute("href")) : "";
         const field = /^(INPUT|SELECT|TEXTAREA)$/.test(k.tagName);
         if (text || href || field) out.push({ key: p, el: k, text: field ? (isSensitive(k) ? "(hidden)" : k.type === "checkbox" ? (k.checked ? "yes" : "no") : squash(k.value)) : text, href: leaf || !k.querySelector("a[href]") ? href : "" });
@@ -1054,28 +1106,44 @@
   }
 
   function listData(el, items) {
+    if (!items && isDl(el)) return dlData(el);
     return listToData((items || repeating(el) || []).map(pieces));
+  }
+
+  // The elements that hold one row each, for scrolling.
+  function rowEls(el, kind) {
+    if (kind === "table") return el.tagName === "TABLE" ? [...el.rows].filter((r) => r.closest("table") === el) : [...el.querySelectorAll('[role="row"]')].filter((r) => r.closest(TABLE_SEL) === el);
+    if (isDl(el)) return [...el.querySelectorAll(":scope > dt, :scope > div > dt")];
+    return repeatGroup(el) || [];
   }
 
   // Everything on the page that reads as a table, biggest first.
   function findTables() {
     const found = [];
     for (const t of deepQuery(document, TABLE_SEL)) {
-      if (t.parentElement?.closest?.(TABLE_SEL) && t.tagName === "TABLE" && t.closest("td, th")) continue; // a layout table inside a cell
+      if (layoutTable(t)) continue;
+      if (t.tagName === "TABLE" && t.parentElement && t.closest("td, th") && tableOf(t.parentElement)) continue; // a table inside a data table's cell
       if (!visible(t, getComputedStyle(t))) continue;
       const d = tableData(t);
       if (d.rows.length) found.push({ el: t, kind: "table", data: d });
     }
-    for (const el of deepQuery(document, "ul, ol, div, section, main, tbody, dl, [role=list], [role=feed]")) {
-      if (el.closest(TABLE_SEL) || !visible(el, getComputedStyle(el))) continue;
-      const items = repeating(el);
-      if (!items) continue;
+    // Cheap checks first: most elements on a page aren't lists.
+    for (const el of deepQuery(document, LIST_SEL)) {
+      const dl = isDl(el);
+      const group = dl ? null : repeatGroup(el);
+      if (!dl && !group) continue;
+      if (tableOf(el) || !visible(el, getComputedStyle(el))) continue;
       if (el.closest("nav, [role=navigation], header, footer") && !el.closest("main")) continue;
+      const items = dl ? null : repeating(el, group);
+      if (!dl && !items) continue;
       const d = listData(el, items);
-      if (d.columns.length && d.rows.length >= 3) found.push({ el, kind: "list", data: d });
+      if (d.columns.length && d.rows.length >= (dl ? 2 : 3)) found.push({ el, kind: "list", data: d });
     }
     // A list inside another found list's item is part of it.
-    return found.filter((f) => !found.some((g) => g !== f && g.kind === "list" && f.kind === "list" && g.el.contains(f.el) && g.data.rows.length >= f.data.rows.length));
+    const lists = found.filter((f) => f.kind === "list");
+    return found
+      .filter((f) => f.kind !== "list" || !lists.some((g) => g !== f && g.el.contains(f.el) && g.data.rows.length >= f.data.rows.length))
+      .sort((a, b) => b.data.rows.length - a.data.rows.length);
   }
 
   function scrollerFor(el) {
@@ -1086,33 +1154,62 @@
     return document.scrollingElement || document.documentElement;
   }
 
-  async function tables({ ref, maxRows = 5000, scrollToEnd }) {
+  // How long scroll_to_end may scroll, well inside the host's 240 s wait.
+  const SCROLL_BUDGET = 120000;
+
+  async function tables({ ref, maxRows = 5000, scrollToEnd, budgetMs }) {
     if (!ref) {
       const found = findTables().slice(0, 15);
       return { found: found.map((f) => ({ ref: refFor(f.el), kind: f.kind, name: tableName(f.el), rows: f.data.rows.length, columns: f.data.columns.slice(0, 12) })) };
     }
     let el = byRef(ref);
-    const asTable = el.closest(TABLE_SEL);
+    const asTable = tableOf(el);
     if (asTable) el = asTable;
-    else if (!repeating(el)) {
+    else if (!isDl(el) && !repeating(el)) {
       // A ref on one item, or on a wrapper around the list.
-      const up = el.parentElement && repeating(el.parentElement) ? el.parentElement : findTables().find((f) => f.el.contains(el) || el.contains(f.el))?.el;
+      let up = el.parentElement && repeating(el.parentElement) ? el.parentElement : null;
+      if (!up) {
+        const found = findTables(), around = found.filter((f) => f.el.contains(el));
+        up = (around.find((f) => !around.some((g) => g !== f && f.el.contains(g.el))) || found.find((f) => el.contains(f.el)))?.el;
+      }
       if (!up) throw new Error("That element isn't a table or a list of similar items. Call extract_table without ref to see what Tether found.");
       el = up;
     }
-    const kind = asTable ? "table" : "list";
+    const kind = el.matches(TABLE_SEL) ? "table" : "list";
     const read = () => (kind === "table" ? tableData(el) : listData(el));
     if (!scrollToEnd) {
       const d = read();
       return { ...d, rows: d.rows.slice(0, maxRows), total: d.rows.length, kind, name: tableName(el), url: location.href };
     }
-    // Scroll the list's container to the end and merge what comes in. A
-    // virtualised list drops rows above the screen, so rows are merged by text.
-    const box = scrollerFor(el);
+    // Scroll through the list and merge what comes in. A virtualised list
+    // keeps only the rows near the screen, so each step moves the last row
+    // read to the top (nothing is skipped) and rows are merged by text. On a
+    // list that grows at the bottom, that is the same as going to the end.
+    // From a row up, so a grid that scrolls inside its own viewport is found.
+    const box = scrollerFor(rowEls(el, kind).at(-1) || el);
+    const page =box === document.scrollingElement || box === document.documentElement;
+    const boxTop = () => (page ? 0 : box.getBoundingClientRect().top + box.clientTop);
+    const go = (y) => { box.scrollTop = y; if (page) window.scrollTo(0, y); };
+    // Where in the scroller the list's last rendered row is.
+    const lastRow = () => {
+      let best = null;
+      for (const r of rowEls(el, kind)) {
+        const b = r.getBoundingClientRect();
+        if (b.height && (!best || b.bottom > best.bottom)) best = b;
+      }
+      const off = box.scrollTop - boxTop();
+      return best && { top: best.top + off, bottom: best.bottom + off };
+    };
+    const probe = () => { const rs = rowEls(el, kind); return `${rs.length}\u0002${rs[0]?.textContent}\u0002${rs[rs.length - 1]?.textContent}`; };
+    const budget = Math.min(Number(budgetMs) || SCROLL_BUDGET, SCROLL_BUDGET);
+    const t0 = Date.now();
+    // Start at the top of the list.
+    const top = el.getBoundingClientRect().top + box.scrollTop - boxTop();
+    if (box.scrollTop > top) { go(Math.max(0, top)); await new Promise((r) => setTimeout(r, 300)); }
     const seen = new Set();
-    let columns = null, rows = [], idle = 0;
-    for (let round = 0; round < 200 && rows.length < maxRows && idle < 3; round++) {
-      const d = read();
+    let columns = null, rows = [], idle = 0, cut = false;
+    let d = read();
+    while (rows.length < maxRows && idle < 3) {
       if (!columns || d.columns.length > columns.length) columns = d.columns;
       let fresh = 0;
       for (const r of d.rows) {
@@ -1122,20 +1219,25 @@
         rows.push(Object.fromEntries(d.columns.map((c, i) => [c, r[i]])));
         fresh++;
       }
-      const before = box.scrollTop;
-      box.scrollTop = box.scrollHeight;
-      if (box === document.scrollingElement) window.scrollTo(0, box.scrollHeight);
-      const t0 = Date.now();
-      let grew = false;
-      while (Date.now() - t0 < 1500) {
-        await new Promise((r) => setTimeout(r, 150));
-        if (read().rows.length !== d.rows.length || box.scrollHeight > before + box.clientHeight + 1) { grew = true; break; }
+      if (rows.length >= maxRows) break;
+      if (Date.now() - t0 > budget) { cut = true; break; }
+      // Nothing awaited since the read, so lastRow sees the rows just read.
+      const before = box.scrollTop, height = box.scrollHeight, mark = probe(), last = lastRow();
+      let next = last ? last.top : before + box.clientHeight;
+      // The list's end is on screen: go to the end, where more may load.
+      if (last && last.bottom < before + box.clientHeight - 2) next = box.scrollHeight;
+      go(Math.max(next, before + 40));
+      const w0 = Date.now();
+      let changed = false;
+      while (!changed && Date.now() - w0 < 1500) {
+        await new Promise((r) => setTimeout(r, 80));
+        changed = probe() !== mark || box.scrollHeight > height;
       }
-      idle = fresh || grew ? 0 : idle + 1;
-      if (!grew && box.scrollTop === before && !fresh) idle++;
+      d = read();
+      idle = fresh || changed ? 0 : idle + (box.scrollTop === before ? 2 : 1);
     }
     const out = rows.slice(0, maxRows).map((o) => columns.map((c) => o[c] ?? ""));
-    return { columns, rows: out, total: rows.length, kind, name: tableName(el), url: location.href, scrolled: true };
+    return { columns, rows: out, total: rows.length, kind, name: tableName(el), url: location.href, scrolled: true, ...(rows.length >= maxRows && { capped: true }), ...(cut && { cut: Math.round((Date.now() - t0) / 1000) }) };
   }
 
   // ---- uploads

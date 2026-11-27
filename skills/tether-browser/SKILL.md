@@ -54,7 +54,7 @@ Only call `request_bypass` (access to every tab) when the task really needs tabs
 More tools:
 - `wait_for` text to appear or disappear after something slow (search results, a save, a toast). Prefer it to fixed waits.
 - `read_text` for long content: articles and results. It's cheaper than reading a big outline.
-- `extract_table` when you need rows: an order history, invoices, search results, a price list, any table. Call it without `ref` to see the tables and lists on the page, then with the `ref` of the one you want. `format` is `markdown` (default), `csv` or `json`. For a list that loads more as you scroll, pass `scroll_to_end: true`. Over 200 rows go to a file and you get its path. Prefer it to reading rows out of the outline or `read_text`.
+- `extract_table` when you need rows: an order history, invoices, search results, a price list, any table. Call it without `ref` to see the tables and lists on the page, then with the `ref` of the one you want. `format` is `markdown` (default), `csv` or `json`. For a list that loads more as you scroll, or a long grid that only shows the rows on screen, pass `scroll_to_end: true`; if the result says it was cut short, rows are missing. Over 200 rows go to a file and you get its path. Prefer it to reading rows out of the outline or `read_text`.
 - `wait_for` keeps waiting when the page navigates (a form that submits and lands on a new page), so wait for text on the page you expect to end on.
 - `screenshot` when layout or visuals matter, or the outline isn't enough (canvas apps, charts, image-heavy pages). Don't screenshot after every step.
 - `click_at` for what the outline can't name: a canvas app (a design tool, a spreadsheet grid, a map, a game), a custom-drawn control, a spot in a chart. Take a `screenshot` with `max_side: 1280` first, then pass `x` and `y` as pixels in that image. `to_x` and `to_y` turn it into a drag. Use `click` with a ref whenever the element is in the outline: refs don't miss.
@@ -71,6 +71,8 @@ Alerts, confirm boxes and prompts that your action opens are reported in its res
 - In Chrome and Edge a confirm box or prompt stays open. Answer it with `answer_dialog` (`accept: true` for OK, false for Cancel, `text` for a prompt). Until you do, other calls on the tab fail with the dialog's text.
 - In Firefox Tether answers Cancel during the action and says so. If OK was right, repeat the action with `dialog: "accept"` (and `dialog_text` for a prompt). You can pass `dialog` up front when you know a click asks "Are you sure?".
 - A confirm box about deleting, paying or sending isn't accepted on your word unless the user allowed the click that opened it. If Tether says the user answers it, ask them in chat.
+- If the user set a rule for the site (always OK or always Cancel), it wins over your `dialog` and the result says so. Don't try to work around it.
+- `run_js` code that opens a dialog gets the same treatment: an alert is closed, a confirm stays open for `answer_dialog` and the value is lost, so run the code again afterwards if you need it.
 
 Cross-origin iframes (payment forms, embedded Google Forms, widgets) are part of the outline. Their refs look like `[f12.e5]` and work in every tool.
 
@@ -91,7 +93,7 @@ These tools are in the `media` group.
 - After clicking something that downloads (an invoice, a CSV export, a PDF), call `wait_for_download` right away. It returns the file's path on disk. `download_file` fetches a URL on a shared site with the user's cookies.
 - `list_media` lists images, video, audio, canvases, background images and the HLS/DASH streams the page loaded, each with an id like `m3`. `save_media` saves one to `~/.tether/media/<site>/`. Streams need the video to have started playing so they appear in the list; a video whose source is a MediaSource `blob:` has no file, so save its stream entry instead.
 - `video_frame` returns the frame a video is showing.
-- `save_pdf` saves the page (a receipt, a statement, an article) as a PDF in Downloads and returns its path, ready for `upload_file`. Chrome and Edge print it with real text. Firefox opens its own Save dialog for the user; tell them to press Save, or pass `as_image: true` to skip the dialog (the PDF is then pictures of the page).
+- `save_pdf` saves the page (a receipt, a statement, an article) as a PDF in Downloads and returns its path, ready for `upload_file`. Chrome and Edge print it with real text. Firefox opens its own Save dialog for the user; tell them to press Save, or pass `as_image: true` to skip the dialog (the PDF is then pictures of the page, 40 pages at most).
 
 ## Testing a site on a phone or a slow network
 

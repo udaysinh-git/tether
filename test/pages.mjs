@@ -12,7 +12,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const root = path.resolve(import.meta.dirname, "..");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tether-pages-"));
-const PORT = 47894;
+const PORT = Number(process.env.TETHER_TEST_PORT) || 47894;
 const env = { ...process.env, TETHER_HOME: home, TETHER_PORT: String(PORT), TETHER_TOOLS: "all", TETHER_DOWNLOADS: path.join(home, "dl") };
 const ok = (c, m) => {
   if (!c) { console.error("FAIL:", m, "\n   last output:", String(globalThis.lastOut || "").slice(0, 900).replace(/\n/g, "\n   ")); process.exitCode = 1; } else console.log("ok  ", m);
@@ -29,6 +29,7 @@ const pages = {
 <button onclick="window.c = confirm('Keep going?')">Check</button>
 <button onclick="window.d = confirm('Delete this invoice?')">Remove</button>
 <button onclick="window.p = prompt('Your name?', 'anon')">Prompt</button>
+<button onclick="window.p2 = prompt('Your city?', 'Pune')">City</button>
 <button onclick="setTimeout(() => { window.late = confirm('Late one?'); }, 400)">Later</button>
 <button onclick="window.t = confirm('Delete all drafts?')">Tidy</button>
 <input id="draft" aria-label="Draft" oninput="window.dirty = true">
@@ -54,9 +55,50 @@ function more() { for (let i = 0; i < 10 && n < 45; i++, n++) { const d = docume
 more(); feed.addEventListener('scroll', () => { if (feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 5) more(); });
 </script>`,
   "/big": `<!doctype html><title>Big</title><table aria-label="Log"><tr><th>N</th><th>Square</th></tr>${Array.from({ length: 250 }, (_, i) => `<tr><td>${i}</td><td>${i * i}</td></tr>`).join("")}</table>`,
+  // A virtualised list: 500 rows of 30 px, only those near the screen in the DOM.
+  "/virtual": `<!doctype html><title>Virtual</title><h1>Virtual</h1>
+<div id="vbox" style="height:300px;overflow:auto"><div id="vin" style="position:relative;height:15000px"></div></div>
+<script>
+const vbox = document.getElementById('vbox'), vin = document.getElementById('vin');
+function draw() { const a = Math.max(0, Math.floor(vbox.scrollTop / 30) - 2), b = Math.min(500, Math.floor(vbox.scrollTop / 30) + 12); vin.textContent = ''; for (let i = a; i < b; i++) { const d = document.createElement('div'); d.className = 'vrow'; d.style.cssText = 'position:absolute;left:0;right:0;height:30px;top:' + i * 30 + 'px'; d.innerHTML = '<span class="name">Row ' + i + '</span> <span class="val">' + i * 7 + '</span>'; vin.append(d); } }
+draw(); vbox.addEventListener('scroll', draw);
+</script>
+<div role="grid" aria-label="Events"><div role="row"><span role="columnheader">Id</span><span role="columnheader">Event</span></div>
+<div id="gview" style="height:200px;overflow:auto"><div id="gin" style="position:relative;height:3600px"></div></div></div>
+<script>
+const gview = document.getElementById('gview'), gin = document.getElementById('gin');
+function gdraw() { const a = Math.max(0, Math.floor(gview.scrollTop / 30) - 1), b = Math.min(120, Math.floor(gview.scrollTop / 30) + 8); gin.textContent = ''; for (let i = a; i < b; i++) { const d = document.createElement('div'); d.setAttribute('role', 'row'); d.style.cssText = 'position:absolute;left:0;right:0;height:30px;top:' + i * 30 + 'px'; d.innerHTML = '<span role="gridcell">E' + i + '</span> <span role="gridcell">event ' + i + '</span>'; gin.append(d); } }
+gdraw(); gview.addEventListener('scroll', gdraw);
+</script>`,
+  "/pagefeed": `<!doctype html><title>Page feed</title><h1>Page feed</h1><div id="pf"></div><footer style="height:300px">Footer</footer>
+<script>
+let n = 0; const pf = document.getElementById('pf');
+function more() { for (let i = 0; i < 20 && n < 70; i++, n++) { const d = document.createElement('div'); d.className = 'post'; d.style.height = '60px'; d.innerHTML = '<b class="who">Poster ' + n + '</b> <i class="msg">Post ' + n + '</i>'; pf.append(d); } }
+more(); addEventListener('scroll', () => { if (scrollY + innerHeight >= document.documentElement.scrollHeight - 400) setTimeout(more, 300); });
+</script>`,
+  "/layout": `<!doctype html><title>Layout</title>
+<table role="presentation" width="100%"><tr><td><h2>News</h2><ul class="news">
+<li><a href="/n/1">Rates go up</a> <span class="when">1h</span></li><li><a href="/n/2">Rain all week</a> <span class="when">2h</span></li>
+<li><a href="/n/3">New park opens</a> <span class="when">3h</span></li><li><a href="/n/4">Bus fares cut</a> <span class="when">4h</span></li></ul></td>
+<td><p>Side bar</p></td></tr></table>
+<table width="100%"><tr><td><b>Old site</b></td></tr><tr><td>
+<table><tr><th>Team</th><th>Points</th></tr><tr><td>Lions</td><td>10</td></tr><tr><td>Bears</td><td>8</td></tr><tr><td>Hawks</td><td>7</td></tr></table>
+</td></tr></table>`,
+  "/edge": `<!doctype html><title>Edge</title>
+<h2>Specs</h2><dl><dt>Weight</dt><dd>2 kg</dd><dt>Colour</dt><dd>Red</dd><dt>Size</dt><dd>Large</dd><dt>Made in</dt><dd>Pune</dd></dl>
+<table aria-label="Stock"><thead><tr><td>Item</td><td>Qty</td></tr></thead><tbody><tr><td>Pen</td><td>3</td></tr><tr><td>Ink</td><td>9</td></tr></tbody></table>
+<table aria-label="Quarters"><tr><td></td><th scope="col">Q1</th><th scope="col">Q2</th></tr><tr><th scope="row">North</th><td>5</td><td>6</td></tr><tr><th scope="row">South</th><td>7</td><td>8</td></tr></table>
+<div role="grid" aria-label="Team"><div role="rowgroup"><div role="row"><div role="columnheader">Name</div><div role="columnheader">Side</div></div></div>
+<div role="rowgroup"><div role="row"><div role="gridcell">Ana</div><div role="gridcell">Red</div></div><div role="row"><div role="gridcell">Raj</div><div role="gridcell">Blue</div></div></div></div>
+<table aria-label="Checks"><tr><th>Name</th><th>Verified</th><th>Plan</th><th>Role</th></tr>
+<tr><td>Ana</td><td><i class="icon" title="Verified"></i></td><td><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Gold" width="8" height="8"></td><td><svg width="8" height="8"><title>Owner</title><rect width="8" height="8"/></svg></td></tr>
+<tr><td>Raj</td><td><i class="icon" title="Not verified"></i></td><td><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Free" width="8" height="8"></td><td><svg aria-label="Guest" width="8" height="8"></svg></td></tr></table>
+<ul class="people"><li><b class="nm">Ana</b> <span class="badge" title="Admin"></span></li><li><b class="nm">Raj</b> <span class="badge" title="Guest"></span></li><li><b class="nm">Mo</b> <span class="badge" title="Guest"></span></li></ul>`,
   "/print": `<!doctype html><title>Receipt</title><h1>Receipt 42</h1><p style="background:#eee">Paid $12.50</p>`,
   "/device": `<!doctype html><meta name="viewport" content="width=device-width"><title>Device</title><h1>Device</h1><button id="b" style="position:absolute;left:30px;top:120px;width:120px;height:40px" onclick="window.hit = (window.hit||0)+1">Tap me</button>
-<script>window.info = () => JSON.stringify({ w: innerWidth, touch: 'ontouchstart' in window || navigator.maxTouchPoints > 0, ua: navigator.userAgent, dark: matchMedia('(prefers-color-scheme: dark)').matches });</script>`,
+<script>window.info = () => JSON.stringify({ w: innerWidth, touch: 'ontouchstart' in window || navigator.maxTouchPoints > 0, ua: navigator.userAgent, dark: matchMedia('(prefers-color-scheme: dark)').matches, mobile: navigator.userAgentData?.mobile, platform: navigator.userAgentData?.platform });</script>`,
+  // 70 bands of 1000 px, each its own colour: longer than 40 PDF pages.
+  "/tall": `<!doctype html><title>Tall</title><style>body{margin:0}div{height:1000px}</style>${Array.from({ length: 70 }, (_, i) => `<div id="b${i}" style="background:hsl(${(i * 47) % 360},80%,50%)"></div>`).join("")}`,
 };
 
 const srv = http
@@ -75,7 +117,7 @@ for (let i = 0; i < 40; i++) {
   if (await fetch(`http://127.0.0.1:${PORT}/health`).then((r) => r.ok, () => false)) break;
   await wait(150);
 }
-const ext = path.join(root, "dist", "chrome");
+const ext = process.env.TETHER_TEST_EXT || path.join(root, "dist", "chrome");
 const ctx = await chromium.launchPersistentContext(path.join(home, "profile"), {
   channel: "chromium",
   headless: true,
@@ -89,7 +131,8 @@ const tab = await ctx.newPage();
 // Playwright answers dialogs itself unless the page has a listener; this one
 // leaves them for Tether and records what it saw.
 const seen = [];
-tab.on("dialog", (d) => seen.push(`${d.type()}:${d.message()}`));
+let lastDialog = null;
+tab.on("dialog", (d) => { seen.push(`${d.type()}:${d.message()}`); lastDialog = d; });
 await tab.goto(site);
 const client = new Client({ name: "claude-code", version: "test" });
 await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(root, "host", "cli.js")], env, stderr: "inherit" }));
@@ -150,6 +193,17 @@ try {
 
     t = await call("click", { ref: r("Prompt"), dialog: "accept", dialog_text: "Uday" });
     ok((await ev("window.p")) === "Uday" && /OK with “Uday”/.test(t.text), "a prompt gets the text the agent gave");
+    t = await call("click", { ref: r("City"), dialog: "accept" });
+    ok((await ev("window.p2")) === "Pune" && /OK with “Pune”/.test(t.text), "a prompt accepted with no text gets its default, as the result says");
+
+    if (TRUSTED) {
+      // run_js: an alert the code opens gets OK; a confirm is left open and said.
+      t = await call("run_js", { code: "alert('Hi from code'); 6 * 7" });
+      ok(!t.r.isError && /^42$/m.test(t.text) && /alert: “Hi from code”\. Tether pressed OK/.test(t.text), "run_js: an alert gets OK and the value comes back with a note");
+      t = await call("run_js", { code: "window.c3 = confirm('Keep going?')" });
+      ok(!t.r.isError && /confirm box: “Keep going\?”[\s\S]*answer_dialog/.test(t.text), "run_js: a confirm is left open and the result says how to answer");
+      await call("answer_dialog", { accept: false });
+    }
 
     // A risky confirm behind a plain button: the agent can't accept it alone.
     t = await call("click", { ref: r("Tidy"), dialog: "accept" });
@@ -163,6 +217,15 @@ try {
     }
     ok((await ev("window.t")) === false, "the risky confirm was not accepted");
 
+    // The user's "always Cancel" for the site beats the agent's dialog: "accept".
+    const siteHost = new URL(site).host;
+    await sw.evaluate((h) => setSiteDialogs(h, "dismiss"), siteHost);
+    t = await call("click", { ref: r("Check"), dialog: "accept" });
+    ok((await ev("window.c")) === false && /answered Cancel \(the rule you set for this site\)/.test(t.text), "the user's always Cancel rule wins over dialog: accept");
+    t = await call("click", { ref: r("Tidy"), dialog: "accept" });
+    ok((await ev("window.t")) === false && /answered Cancel \(the rule you set/.test(t.text), "a risky confirm under that rule is cancelled too");
+    await sw.evaluate((h) => setSiteDialogs(h, ""), siteHost);
+
     // A risky button: the user allows the click, which covers its confirm box.
     const pending = call("click", { ref: r("Remove"), dialog: "accept" });
     let c = null;
@@ -171,6 +234,15 @@ try {
     await sw.evaluate((id) => answerConfirm(id, true), tabId);
     t = await pending;
     ok((await ev("window.d")) === true, "once the user allowed the click, its confirm is accepted");
+    if (TRUSTED) {
+      // That permission doesn't carry over to a risky box much later.
+      await wait(2000);
+      await ev("setTimeout(() => { window.d2 = confirm('Delete this invoice?'); }, 50)");
+      await wait(300);
+      t = await call("answer_dialog", { accept: true });
+      ok(t.r.isError && /the user answers it/.test(t.text), "a click allowed earlier doesn't let the agent accept a risky box opened later");
+      await call("answer_dialog", { accept: false });
+    }
 
     // A confirm that opens just after the click returned.
     t = await call("click", { ref: r("Later") });
@@ -187,10 +259,30 @@ try {
     // Leave site?
     snap = (await call("snapshot")).text;
     await call("type", { ref: refIn(snap, 'textbox "Draft"'), text: "unsaved words" });
+    // An "always OK" rule is for confirm boxes; it doesn't leave unsaved work.
+    await sw.evaluate((h) => setSiteDialogs(h, "accept"), siteHost);
     t = await call("navigate", { url: site + "/later" });
-    ok(/unsaved changes/.test(t.text) && /leave: true/.test(t.text) && tab.url().endsWith("/dialogs"), "navigating away from unsaved work stays and says how to leave");
+    await sw.evaluate((h) => setSiteDialogs(h, ""), siteHost);
+    ok(/unsaved changes/.test(t.text) && /leave: true/.test(t.text) && tab.url().endsWith("/dialogs"), "navigating away from unsaved work stays and says how to leave, whatever the site rule");
+    t = await call("navigate", { action: "reload" });
+    ok(/unsaved changes/.test(t.text) && /leave: true/.test(t.text) && (await ev("window.dirty")) === true, "reloading unsaved work stays too and says how to leave");
     t = await call("navigate", { url: site + "/later", leave: true });
     ok(!t.r.isError && /Arrived/.test(t.text), "leave: true leaves anyway");
+
+    if (!TRUSTED) {
+      // The hook's leave() lasts a moment: a page that is still there after it
+      // (a download, a failed load) gets its "Leave site?" protection back.
+      await tab.goto(site + "/dialogs");
+      await wait(500);
+      await ev("window.dirty = true; window.onbeforeunload = () => 'stay'");
+      const warns = () => sw.evaluate((id) => pageDialogs(id, "warns"), tabId);
+      await sw.evaluate((id) => pageDialogs(id, "leave", { ms: 600 }), tabId);
+      const during = await warns();
+      await wait(1000);
+      const after = await warns();
+      ok(during === false && after === true && (await ev("typeof window.onbeforeunload")) === "function", `leave only holds for a moment (warns ${during} during, ${after} after)`);
+      await ev("window.dirty = false; window.onbeforeunload = null");
+    }
 
     if (TRUSTED) {
       await tab.goto(site + "/dialogs");
@@ -201,6 +293,17 @@ try {
       ok(t.r.isError && /alert: “From a timer”/.test(t.text), "a dialog outside any action is left open and the agent is told");
       t = await call("answer_dialog", { accept: true });
       ok(!t.r.isError && /pressed OK/.test(t.text), "answer_dialog closes it");
+
+      // end_session on a tab with a box open works, and forgets the box.
+      const handle = (await call("list_tabs")).text.match(/(\w+:\d+)/)?.[1];
+      await ev("setTimeout(() => confirm('Still there?'), 50)");
+      await wait(300);
+      t = await call("end_session", { tab: handle });
+      const stale = await sw.evaluate((id) => openDialogs.has(id), tabId);
+      ok(!t.r.isError && /Stopped using/.test(t.text) && !stale, "end_session works with a dialog open and leaves nothing stale");
+      await lastDialog?.dismiss().catch(() => {});
+      await sw.evaluate((id) => share(id), tabId);
+      await wait(1200);
     }
   }
 
@@ -223,12 +326,63 @@ try {
     const fref = lists.find((l) => /10 rows/.test(l))?.match(/(e\d+)/)?.[1];
     t = await call("extract_table", { ref: fref, scroll_to_end: true, format: "csv" });
     ok(/45 rows, after scrolling to the end/.test(t.text) && /User 44,Message 44/.test(t.text), "scroll_to_end loads a list that grows as it scrolls");
+    const snap = (await call("snapshot")).text;
+    t = await call("extract_table", { ref: refIn(snap, 'link "INV-2"') });
+    ok(/table “Invoices”: 4 rows/.test(t.text), "a ref on a link in a table cell reads the table");
+    t = await call("extract_table", { ref: refIn(snap, 'link "Red kettle"') });
+    ok(/list[^\n]*: 4 rows/.test(t.text) && /Steel kettle/.test(t.text), "a ref on a link in a list item reads that list");
     await tab.goto(site + "/big");
     await wait(200);
     t = await call("extract_table");
     t = await call("extract_table", { ref: t.text.match(/(e\d+) table/)?.[1] });
     const file = t.text.match(/^(.*\.csv)$/m)?.[1];
     ok(file && fs.existsSync(file) && fs.readFileSync(file, "utf8").split("\r\n").length === 252, "a big table is written to a CSV file");
+
+    // A virtualised list, already scrolled part way: every row comes back, in order.
+    await tab.goto(site + "/virtual");
+    await wait(300);
+    t = await call("extract_table");
+    const vref = t.text.match(/(e\d+) list/)?.[1];
+    await ev("document.getElementById('vbox').scrollTop = 6000");
+    await wait(200);
+    const t0 = Date.now();
+    t = await call("extract_table", { ref: vref, scroll_to_end: true, format: "csv" });
+    const vfile = t.text.match(/^(.*\.csv)$/m)?.[1];
+    const names = vfile ? fs.readFileSync(vfile, "utf8").trim().split("\r\n").slice(1).map((l) => l.split(",")[0]) : [];
+    ok(names.length === 500 && names.every((n, i) => n === `Row ${i}`) && /500 rows, after scrolling to the end/.test(t.text), `scroll_to_end reads every row of a virtualised list, in order (${names.length} rows in ${Date.now() - t0} ms)`);
+    t = await call("extract_table");
+    t = await call("extract_table", { ref: t.text.match(/(e\d+) table “Events”/)?.[1], scroll_to_end: true, format: "csv" });
+    const ids = (t.text.match(/^E\d+(?=,)/gm) || []).concat(t.text.includes(".csv") ? fs.readFileSync(t.text.match(/^(.*\.csv)$/m)[1], "utf8").match(/^E\d+(?=,)/gm) : []);
+    ok(ids.length === 120 && ids.every((x, i) => x === `E${i}`), `scroll_to_end scrolls an ARIA grid's own viewport (${ids.length} rows)`);
+    const cut = await sw.evaluate(({ id, ref }) => chrome.tabs.sendMessage(id, { cmd: "tables", ref, scrollToEnd: true, maxRows: 5000, budgetMs: 1500 }), { id: tabId, ref: vref });
+    ok(cut.cut > 0 && cut.rows.length > 10 && cut.rows.length < 500, `a scroll that runs out of time returns the rows so far and says so (${cut.rows?.length} rows)`);
+
+    await tab.goto(site + "/pagefeed");
+    await wait(300);
+    t = await call("extract_table");
+    t = await call("extract_table", { ref: t.text.match(/(e\d+) list/)?.[1], scroll_to_end: true, format: "csv" });
+    ok(/70 rows, after scrolling to the end/.test(t.text) && /Poster 69,Post 69/.test(t.text), "scroll_to_end loads a list that grows as the page scrolls");
+
+    await tab.goto(site + "/layout");
+    await wait(300);
+    t = await call("extract_table");
+    ok(/list “News”: 4 rows/.test(t.text) && /table: 3 rows; Team, Points/.test(t.text) && t.text.split("\n").filter((l) => / table/.test(l)).length === 1, "layout tables are skipped; the list and table inside them are found");
+
+    await tab.goto(site + "/edge");
+    await wait(300);
+    t = await call("extract_table");
+    const found = t.text;
+    const line = (re) => found.split("\n").find((l) => re.test(l)) || "";
+    const get = async (re) => { const s = (await call("extract_table", { ref: line(re).match(/(e\d+)/)?.[1], format: "json" })).text; return JSON.parse(s.slice(s.indexOf("["))); };
+    const specs = await get(/Specs/);
+    ok(/4 rows; term, description/.test(line(/Specs/)) && specs[3]?.term === "Made in" && specs[3]?.description === "Pune", "a dl is read as term and description pairs");
+    ok(/2 rows; Item, Qty/.test(line(/Stock/)), "td header cells in a thead name the columns");
+    const qs = await get(/Quarters/);
+    ok(/2 rows; col1, Q1, Q2/.test(line(/Quarters/)) && qs[0]?.col1 === "North" && qs[1]?.Q2 === "8", "a header row with an empty corner cell names the columns; row headers stay data");
+    ok(/2 rows; Name, Side/.test(line(/Team/)), "an ARIA grid with rows in rowgroups");
+    const cs = await get(/Checks/);
+    ok(cs[0]?.Verified === "Verified" && cs[1]?.Verified === "Not verified" && cs[0]?.Plan === "Gold" && cs[0]?.Role === "Owner" && cs[1]?.Role === "Guest", "icon cells read their title, alt or SVG label");
+    ok(/3 rows; b, badge/.test(line(/badge/)), "a list item's icon is read by its title");
   }
 
   // ---- emulate
@@ -244,6 +398,7 @@ try {
       await call("navigate", { action: "reload" });
       let i = await info();
       ok(i.w === 393 && i.touch && /iPhone/.test(i.ua), `the page sees a phone (${i.w}px, touch ${i.touch})`);
+      ok(i.mobile === true && i.platform === "iOS", `navigator.userAgentData says a phone too (mobile ${i.mobile}, ${i.platform})`);
       const shot = await call("screenshot", { max_side: 1280 });
       const img = shot.r.content.find((c) => c.type === "image");
       ok(img && shot.r.content.length, "screenshots work while emulating");
@@ -260,7 +415,21 @@ try {
       t = await call("emulate", { reset: true });
       await call("navigate", { action: "reload" });
       i = await info();
-      ok(i.w > 900 && !/iPhone/.test(i.ua) && !i.dark, "reset puts everything back");
+      ok(i.w > 900 && !/iPhone/.test(i.ua) && !i.dark && !i.mobile, "reset puts everything back");
+
+      // Stopping sharing lets go of the debugger, which ends the emulation:
+      // nothing of it may be left for the next share.
+      await call("emulate", { device: "Pixel 8" });
+      await call("navigate", { action: "reload" });
+      i = await info();
+      ok(i.mobile === true && i.platform === "Android" && /Pixel 8/.test(i.ua), `Pixel 8 says Android in userAgentData (${i.platform})`);
+      await sw.evaluate(async (id) => { await unshare(id); await share(id); }, tabId);
+      await wait(1200);
+      const left = await sw.evaluate((id) => emulating.has(id), tabId);
+      ok(!left, "unsharing forgets the emulation (the popup reads it), so a new share starts clean");
+      await tab.reload();
+      i = await info();
+      ok(i.w > 900 && !i.mobile, "and the page is back to the real browser");
     }
   }
 
@@ -290,6 +459,45 @@ try {
     t = await call("save_pdf", { as_image: true });
     file = pdfAt(t);
     ok(file && fs.readFileSync(file).subarray(0, 5).toString() === "%PDF-" && /Receipt/.test(path.basename(file)) && /isn't selectable/.test(t.text), "as_image makes a PDF from screenshots, named after the page");
+
+    if (TRUSTED) {
+      // A page 70000 px tall, far past what one capture can hold: one capture
+      // per page, each showing its own part, and a note that it stops at 40.
+      await tab.goto(site + "/tall");
+      await wait(300);
+      t = await call("save_pdf", { as_image: true });
+      file = pdfAt(t);
+      const buf = file ? fs.readFileSync(file) : Buffer.alloc(0);
+      const jpegs = [];
+      for (let at = 0; (at = buf.indexOf("/Subtype /Image", at)) !== -1; ) {
+        const s = buf.indexOf("stream\n", at) + 7, e = buf.indexOf("\nendstream", s);
+        jpegs.push(buf.subarray(s, e).toString("base64"));
+        at = e;
+      }
+      ok(jpegs.length === 40 && /40 pages/.test(t.text) && /stops at 40 pages/.test(t.text), `a long page makes 40 pages and says it stops there (${jpegs.length})`);
+      const pageH = Math.round((await ev("innerWidth")) * 1.414);
+      let wrong = [];
+      for (const k of [0, 9, 20, 39]) {
+        if (!jpegs[k]) { wrong.push(`${k}: missing`); continue; }
+        // A point in the middle of the first band that starts on this page.
+        const band = Math.ceil((k * pageH) / 1000), y = band * 1000 + 500 - k * pageH;
+        const [got, want] = await tab.evaluate(async ({ data, y, id }) => {
+          const img = new Image();
+          img.src = "data:image/jpeg;base64," + data;
+          await img.decode();
+          const c = document.createElement("canvas");
+          c.width = img.width; c.height = img.height;
+          const g = c.getContext("2d");
+          g.drawImage(img, 0, 0);
+          const k = img.width / innerWidth;
+          const px = [...g.getImageData(Math.round(img.width / 2), Math.round(y * k), 1, 1).data.slice(0, 3)];
+          const m = getComputedStyle(document.getElementById(id)).backgroundColor.match(/\d+/g).map(Number);
+          return [px, m];
+        }, { data: jpegs[k], y, id: `b${band}` });
+        if (got.some((v, i) => Math.abs(v - want[i]) > 40)) wrong.push(`${k}: ${got} vs ${want}`);
+      }
+      ok(!wrong.length, `each PDF page shows its own part of a long page (${wrong.join("; ") || "pages 1, 10, 21, 40 match"})`);
+    }
   }
 } catch (e) {
   console.error("FAIL: threw", e);

@@ -11,7 +11,7 @@ import { saveMedia, formatMedia } from "./media.js";
 import { listWatchers, getWatcher, saveWatcher, runWatcher, deleteWatcher } from "./watchers.js";
 import { saveShots } from "./gallery.js";
 import { resolveFiles, payload, fileLine, kb, BYTES_CAP } from "./files.js";
-import { INLINE_ROWS, writeTable, formatTable } from "./tables.js";
+import { INLINE_ROWS, writeTable, formatTable, tableSummary } from "./tables.js";
 import { savePdfFrom } from "./pdf.js";
 import { ANNOTATIONS, annotationsFor, GROUPS, LOADERS, groupOf } from "./annotations.js";
 
@@ -277,7 +277,9 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
       const { handle } = hub.resolveTab(a.tab);
       hub.activity(agentName(), "run_js", handle, "ran a script");
       const res = await hub.callTab(handle, "runJs", { code: a.code, agent: agentName() }, ACT_MS);
-      return text(res.value === undefined ? "undefined" : JSON.stringify(res.value, null, 2));
+      // A dialog the code opened adds a note; one left open means no value.
+      const v = res.value === undefined ? (res.note ? "" : "undefined") : JSON.stringify(res.value, null, 2);
+      return text([v, res.note].filter(Boolean).join("\n"));
     }
   );
 
@@ -354,7 +356,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
         if (!r.found?.length) return text("No tables or lists of similar items on this page. read_text gets its text.");
         return text(`Found on the page (pass a ref to read one):\n${r.found.map((f) => `  ${f.ref} ${f.kind}${f.name ? ` “${f.name}”` : ""}: ${f.rows} row${f.rows === 1 ? "" : "s"}; ${f.columns.join(", ")}`).join("\n")}`);
       }
-      const what = `${r.kind}${r.name ? ` “${r.name}”` : ""}: ${r.rows.length} row${r.rows.length === 1 ? "" : "s"}${r.total > r.rows.length ? ` of ${r.total}` : ""}${r.scrolled ? ", after scrolling to the end" : ""}`;
+      const what = tableSummary(r);
       if (r.rows.length > INLINE_ROWS) {
         const file = writeTable({ columns: r.columns, rows: r.rows, host: hostOf(r.url), name: r.name || r.kind, format: a.format === "markdown" ? "csv" : a.format || "csv" });
         return text(`${what}. Too many to show here, so they are in\n${file}\n\nThe first 10:\n${formatTable(r.columns, r.rows.slice(0, 10), "markdown")}`);

@@ -90,7 +90,7 @@ export async function savePdfFrom(hub, handle, { title, ...p }) {
   } else {
     if (!r.images?.length) throw new Error("Couldn't capture the page.");
     buf = imagesToPdf(r.images);
-    note = `${r.images.length} page${r.images.length === 1 ? "" : "s"}, ${kb(buf.length)}, made from screenshots of the page, so the text isn't selectable${r.fallback ? " (printing needs Chrome with Real input on)" : ""}.`;
+    note = `${r.images.length} page${r.images.length === 1 ? "" : "s"}, ${kb(buf.length)}, made from screenshots of the page, so the text isn't selectable${r.fallback ? " (printing needs Chrome with Real input on)" : ""}.${r.truncated ? ` The page is longer than that: the PDF stops at ${r.maxPages || r.images.length} pages.` : ""}`;
   }
   return `Saved ${writePdf(buf, p.filename, title)}\n${note}`;
 }

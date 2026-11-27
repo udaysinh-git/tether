@@ -39,6 +39,18 @@ export function writeTable({ columns, rows, host, name, format = "csv" }) {
   return file;
 }
 
+// The first line of an extract_table result. r.cut is the seconds spent
+// scrolling when scroll_to_end ran out of time; r.capped means it stopped at
+// max_rows.
+export function tableSummary(r) {
+  const n = r.rows.length;
+  let s = `${r.kind}${r.name ? ` “${r.name}”` : ""}: ${n} row${n === 1 ? "" : "s"}${r.total > n ? ` of ${r.total}` : ""}`;
+  if (r.cut) s += `, cut short after ${r.cut} s of scrolling, so there may be more rows below`;
+  else if (r.capped) s += ", stopped scrolling at max_rows, so there may be more rows below";
+  else if (r.scrolled) s += ", after scrolling to the end";
+  return s;
+}
+
 export function formatTable(columns, rows, format = "markdown") {
   return format === "json" ? toJson(columns, rows) : format === "csv" ? toCsv(columns, rows).trimEnd() : toMarkdown(columns, rows);
 }

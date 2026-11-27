@@ -256,6 +256,12 @@ const cli = process.platform === "win32" ? "C:\\Users\\me\\AppData\\Roaming\\npm
   ok(JSON.parse(toJson(cols, rows))[0].Note === 'says "hi", twice', "JSON keys rows by column");
   const f = writeTable({ columns: cols, rows, host: "shop.test", name: "My orders", format: "csv" });
   ok(f.includes(path.join("tables", "shop.test")) && /My-orders-.*\.csv$/.test(f) && read(f) === csv, "big tables are written under tables/<site>/");
+  const { tableSummary } = await import("../host/tables.js");
+  const r3 = { kind: "list", name: "Feed", rows: [[1], [2], [3]], total: 3, scrolled: true };
+  ok(tableSummary(r3) === "list “Feed”: 3 rows, after scrolling to the end", "a full scroll says it reached the end");
+  ok(/3 rows, cut short after 120 s of scrolling, so there may be more rows below$/.test(tableSummary({ ...r3, cut: 120 })), "a scroll that ran out of time says there may be more");
+  ok(/3 rows of 5, stopped scrolling at max_rows, so there may be more/.test(tableSummary({ ...r3, total: 5, capped: true })), "a scroll stopped by max_rows says so");
+  ok(tableSummary({ kind: "table", rows: [[1]], total: 1 }) === "table: 1 row", "no scroll, no note");
 
   process.env.TETHER_DOWNLOADS = path.join(tmp, "dl");
   const { imagesToPdf, pageCount, pdfName, writePdf } = await import("../host/pdf.js");

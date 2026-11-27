@@ -883,6 +883,7 @@ async function endSession({ windowId, tabId }) {
 api.windows.onRemoved.addListener(async (wid) => {
   await ready;
   if (state.agentWindows.delete(wid)) persistWindows();
+  for (const k of [...agentGroups.keys()]) if (k.startsWith(`${wid}:`)) agentGroups.delete(k);
 });
 
 // Each browser keeps extensions off its own add-on store: Chromium off the
@@ -1000,6 +1001,7 @@ api.tabs.onRemoved.addListener(async (tabId) => {
   state.applied.delete(tabId);
   state.preview.delete(tabId);
   state.recPaused.delete(tabId);
+  for (const m of [lastAct, acting, dialogLater, dialogWaiters, commitWaiters, openDialogs, emulating]) m.delete(tabId);
   if (state.recording.has(tabId)) {
     state.recording.delete(tabId);
     persistRec();
@@ -1035,7 +1037,7 @@ api.webNavigation.onCommitted.addListener(async (d) => {
   state.applied.delete(d.tabId);
   state.preview.delete(d.tabId);
   applyStyles(d.tabId, d.url);
-  if (state.shared.has(d.tabId) && !state.cdp.has(d.tabId)) injectConsoleHook(d.tabId).then(() => docHolds.get(d.tabId)?.());
+  if (state.shared.has(d.tabId) && !state.cdp.has(d.tabId)) injectConsoleHook(d.tabId, hookArmFor(d.tabId)).then(() => docHolds.get(d.tabId)?.());
 });
 
 api.webNavigation.onDOMContentLoaded.addListener(async (d) => {
@@ -1541,9 +1543,10 @@ function updatePills() {
   for (const id of state.shared.keys()) toContent(id, { cmd: "agents" }, false).catch(() => {});
 }
 
-function injectConsoleHook(tabId) {
-  const run = (func) => api.scripting.executeScript({ target: { tabId, allFrames: false }, world: "MAIN", injectImmediately: true, func }).catch(() => {});
-  return Promise.all([run(consoleHook), run(dialogHook)]);
+// arm: options to arm the dialog hook with at once (see hookArmFor).
+function injectConsoleHook(tabId, arm = null) {
+  const run = (func, args = []) => api.scripting.executeScript({ target: { tabId, allFrames: false }, world: "MAIN", injectImmediately: true, func, args }).catch(() => {});
+  return Promise.all([run(consoleHook), run(dialogHook, [arm])]);
 }
 
 // Firefox: a page's own scripts can run before the hook lands, and what they
@@ -1630,7 +1633,11 @@ async function attachCdp(tabId) {
   }
 }
 
+// debugger.onDetach doesn't fire for a detach the extension asks for, so what
+// the debugger set up on the tab is forgotten here too.
 function detachCdp(tabId) {
+  openDialogs.delete(tabId);
+  if (emulating.delete(tabId)) broadcast();
   if (!state.cdp.has(tabId)) return;
   state.cdp.delete(tabId);
   api.debugger.detach({ tabId }).catch(() => {});
@@ -1890,7 +1897,7 @@ async function handleCall(method, p) {
     if (state.confirming.has(tabId) && !ASKABLE.has(method)) throw new Error(STILL_DECIDING);
     await gate(tabId, method, p);
   }
-  const res = tabId != null && DIALOG_ACTIONS.has(method) ? await withDialogs(tabId, p, () => runCall(method, p)) : await runCall(method, p);
+  const res = tabId != null && DIALOG_ACTIONS.has(method) ? await withDialogs(tabId, method, p, () => runCall(method, p)) : await runCall(method, p);
   if (tabId != null && FEED_METHODS.has(method)) {
     const line = method === "navigate" ? (p.url ? `went to ${shortUrl(p.url)}` : p.action === "back" || p.action === "forward" ? `went ${p.action}` : "reloaded the page") : lowerFirst(res?.note);
     pushFeed(tabId, p.agent, line);
@@ -2092,15 +2099,16 @@ async function findElement(tabId, p) {
 // answers them as they are asked, since the page waits for the value; it only
 // does so during an agent's action, so the user's own dialogs are untouched.
 
-const DIALOG_ACTIONS = new Set(["click", "clickAt", "hover", "type", "fill", "select", "press", "drag", "navigate", "scroll", "upload"]);
-const DIALOG_FREE = new Set(["answerDialog", "screenshot", "waitUser", "network", "networkDetail", "console", "cookies", "downloads", "closeTab"]);
+const DIALOG_ACTIONS = new Set(["click", "clickAt", "hover", "type", "fill", "select", "press", "drag", "navigate", "scroll", "upload", "runJs"]);
+const DIALOG_FREE = new Set(["answerDialog", "screenshot", "waitUser", "network", "networkDetail", "console", "cookies", "downloads", "closeTab", "endSession"]);
+const LEAVE_MS = 5000; // how long the hook's leave() keeps "Leave site?" away
 const DIALOG_AFTER_MS = 1500; // a dialog this soon after an action counts as the action's
 const DIALOG_RISKY = /\b(buy|pay|payment|purchase|checkout|order|send|post|publish|delete|remove|erase|destroy|discard|trash|transfer|withdraw|donate|subscribe|unsubscribe|book|reserve|approve|deactivate|close (my |your |this )?account|cancel|merge|deploy|archive|block|unfollow|share|upgrade|downgrade|renew|overwrite|replace|permanently)\b/i;
 const openDialogs = new Map(); // tabId -> { type, message, defaultPrompt, url, allowed }
 const dialogWaiters = new Map(); // tabId -> Set(resolve)
 const dialogLater = new Map(); // tabId -> notes for dialogs answered after an action returned
-const acting = new Map(); // tabId -> { p, count } while an agent action runs
-const lastAct = new Map(); // tabId -> { p, at } when the last action ended
+const acting = new Map(); // tabId -> { p, method, count, arm } while an agent action runs
+const lastAct = new Map(); // tabId -> { p, method, at, arm } when the last action ended
 
 const quoteMsg = (m) => `“${String(m || "").replace(/\s+/g, " ").trim().slice(0, 300)}”`;
 const DIALOG_NAME = { alert: "an alert", confirm: "a confirm box", prompt: "a prompt", beforeunload: "a “Leave site?” box" };
@@ -2139,43 +2147,66 @@ async function needsUser(tabId, message, allowed) {
   return (await siteAsk(hostOf(tab?.url || ""))) !== "never";
 }
 
-// How to answer, or null to leave it open for the agent.
-async function dialogChoice(tabId, d, p) {
+// How to answer, or null to leave it open for the agent. For a confirm or
+// prompt the user's rule for the site wins over what the agent asked; "Leave
+// site?" only follows the agent's leave / dialog.
+async function dialogChoice(tabId, d, p, method) {
   if (d.type === "alert") return { accept: true };
-  const asked = d.type === "beforeunload" ? (p.leave ? "accept" : p.dialog) : p.dialog;
-  if (asked) {
-    const accept = asked === "accept";
-    if (accept && d.type !== "beforeunload" && (await needsUser(tabId, d.message, d.allowed || p.userAllowed))) return null;
-    return { accept, text: p.dialogText };
+  if (d.type === "beforeunload") {
+    const asked = p.leave ? "accept" : p.dialog;
+    return { accept: asked === "accept", via: method === "navigate" ? "navigate" : "" };
   }
   const rule = await siteDialogRule(tabId);
-  if (rule && !(rule === "accept" && d.type === "beforeunload")) return { accept: rule === "accept", why: "(the rule you set for this site)" };
-  if (d.type === "beforeunload") return { accept: false, via: p.url || p.action ? "navigate" : "" };
-  return null;
+  if (rule) return { accept: rule === "accept", why: "(the rule you set for this site)" };
+  if (!p.dialog) return null;
+  const accept = p.dialog === "accept";
+  if (accept && (await needsUser(tabId, d.message, d.allowed || p.userAllowed))) return null;
+  return { accept, text: p.dialogText };
 }
 
-async function cdpAnswer(tabId, c) {
+// A prompt accepted with no text gets its default, as a person pressing OK would.
+async function cdpAnswer(tabId, c, d) {
   openDialogs.delete(tabId);
-  await cdp(tabId, "Page.handleJavaScriptDialog", { accept: !!c.accept, ...(c.text != null ? { promptText: String(c.text) } : {}) });
+  const text = c.text ?? (c.accept && d?.type === "prompt" ? d.defaultPrompt ?? "" : null);
+  await cdp(tabId, "Page.handleJavaScriptDialog", { accept: !!c.accept, ...(text != null ? { promptText: String(text) } : {}) });
 }
 
 function onDialogOpened(tabId, p) {
   const run = acting.get(tabId);
   const recent = lastAct.get(tabId);
-  const d = { type: p.type, message: p.message || "", defaultPrompt: p.defaultPrompt, url: p.url, allowed: !!(run?.p.userAllowed || (recent && recent.p.userAllowed)) };
+  const fresh = recent && Date.now() - recent.at < DIALOG_AFTER_MS ? recent : null;
+  const d = { type: p.type, message: p.message || "", defaultPrompt: p.defaultPrompt, url: p.url, allowed: !!(run?.p.userAllowed || fresh?.p.userAllowed) };
   openDialogs.set(tabId, d);
   const ws = dialogWaiters.get(tabId);
   if (ws?.size) { for (const w of ws) w(d); return; }
   // Opened just after an action returned (a timer, a slow handler): answer it
   // the same way and report it with the next result. Otherwise it is the
   // user's, or waits for answer_dialog.
-  if (!run && recent && Date.now() - recent.at < DIALOG_AFTER_MS) {
-    dialogChoice(tabId, d, recent.p).then(async (c) => {
+  if (!run && fresh) {
+    dialogChoice(tabId, d, fresh.p, fresh.method).then(async (c) => {
       if (!c || openDialogs.get(tabId) !== d) return;
-      await cdpAnswer(tabId, c).catch(() => {});
+      await cdpAnswer(tabId, c, d).catch(() => {});
       dialogLater.set(tabId, [...(dialogLater.get(tabId) || []), answeredNote(d, c)]);
     });
   }
+}
+
+// Firefox: what to arm the hook in a document that just committed with, when
+// an agent's action on the tab is running or just ended (a form posted and the
+// next page says "Saved" while it loads). Null otherwise.
+function hookArmFor(tabId) {
+  const run = acting.get(tabId);
+  if (run?.arm) return run.arm;
+  const recent = lastAct.get(tabId);
+  if (!recent?.arm || Date.now() - recent.at >= DIALOG_AFTER_MS) return null;
+  // Nobody takes this document's log at the end of an action: collect it for
+  // the next result, unless an action that will take it is running by then.
+  setTimeout(async () => {
+    if (acting.has(tabId) || !state.shared.has(tabId)) return;
+    const log = await pageDialogs(tabId, "take", { until: 0 });
+    if (log?.length) dialogLater.set(tabId, [...(dialogLater.get(tabId) || []), ...log.map(hookNote)]);
+  }, DIALOG_AFTER_MS + 500);
+  return { ...recent.arm, until: Date.now() + DIALOG_AFTER_MS };
 }
 
 function nextDialog(tabId) {
@@ -2189,22 +2220,27 @@ function nextDialog(tabId) {
 
 // Runs an action and deals with the dialogs it opens. Returns the action's
 // result with a line per dialog added to its note.
-async function withDialogs(tabId, p, fn) {
-  const run = acting.get(tabId) || { p, count: 0 };
+async function withDialogs(tabId, method, p, fn) {
+  const run = acting.get(tabId) || { p, method, count: 0 };
   run.count++;
   acting.set(tabId, run);
   const notes = [...(dialogLater.get(tabId) || [])];
   dialogLater.delete(tabId);
   const hooked = !state.cdp.has(tabId);
-  if (hooked) await pageDialogs(tabId, "arm", { until: Date.now() + 10 * 60000, answer: p.leave ? "accept" : p.dialog, text: p.dialogText, rule: await siteDialogRule(tabId), risky: !(await needsUser(tabId, "delete", p.userAllowed)) ? null : DIALOG_RISKY.source });
+  let arm = null;
+  if (hooked) {
+    arm = { until: Date.now() + 10 * 60000, answer: p.dialog, text: p.dialogText, rule: await siteDialogRule(tabId), risky: !(await needsUser(tabId, "delete", p.userAllowed)) ? null : DIALOG_RISKY.source };
+    run.arm = run.arm || arm;
+    await pageDialogs(tabId, "arm", arm);
+  }
   let res;
   try {
-    if (hooked && p.url && !p.leave) {
+    if (hooked && method === "navigate" && !p.leave) {
       // Firefox would stop at "Leave site?" and wait for a person.
       const warns = await pageDialogs(tabId, "warns");
       if (warns) throw new Error('This page has unsaved changes: leaving would show a “Leave site?” box. Call navigate again with leave: true to leave anyway.');
     }
-    if (hooked && p.leave) await pageDialogs(tabId, "leave");
+    if (hooked && p.leave) await pageDialogs(tabId, "leave", { ms: LEAVE_MS });
     const work = Promise.resolve().then(fn).then((v) => ({ v }), (e) => ({ e }));
     for (;;) {
       const nd = nextDialog(tabId);
@@ -2216,7 +2252,7 @@ async function withDialogs(tabId, p, fn) {
         res = r.v;
         break;
       }
-      const c = await dialogChoice(tabId, r.d, p);
+      const c = await dialogChoice(tabId, r.d, p, method);
       if (!c) {
         // Left open: the action's own call waits behind it, so return now.
         notes.push(dialogOpenNote(r.d));
@@ -2224,12 +2260,12 @@ async function withDialogs(tabId, p, fn) {
         res = { note: "" };
         break;
       }
-      await cdpAnswer(tabId, c).catch(() => {});
-      notes.push(answeredNote(r.d, { ...c, via: p.url || p.action ? "navigate" : "" }));
+      await cdpAnswer(tabId, c, r.d).catch(() => {});
+      notes.push(answeredNote(r.d, c));
     }
   } finally {
     if (--run.count <= 0) acting.delete(tabId);
-    lastAct.set(tabId, { p, at: Date.now() });
+    if (state.shared.has(tabId)) lastAct.set(tabId, { p, method, at: Date.now(), arm });
     if (hooked) {
       const log = await pageDialogs(tabId, "take", { until: Date.now() + DIALOG_AFTER_MS }).catch(() => null);
       for (const d of log || []) notes.push(hookNote(d));
@@ -2247,9 +2283,9 @@ async function answerDialog(tabId, p) {
     throw new Error(`${quoteMsg(d.message)} reads as deleting, paying or sending, so the user answers it: ask them in chat to press OK or Cancel in the box on the page, then carry on.`);
   }
   const c = { accept: !!p.accept, text: p.text };
-  await cdpAnswer(tabId, c);
+  await cdpAnswer(tabId, c, d);
   pushFeed(tabId, p.agent, d.type === "alert" ? "closed an alert" : `answered ${c.accept ? "OK" : "Cancel"} to ${quoteMsg(d.message)}`);
-  return withDialogs(tabId, p, async () => {
+  return withDialogs(tabId, "answerDialog", p, async () => {
     await settle(tabId);
     return { note: answeredNote(d, c, "You") };
   });
@@ -2259,7 +2295,8 @@ function hookNote(d) {
   if (d.type === "alert") return answeredNote(d, { accept: true });
   if (d.type === "beforeunload") return "The page warned about leaving; Tether left anyway.";
   const c = { accept: d.accept, text: d.text };
-  if (d.held) c.why = "because it reads as deleting, paying or sending and the user hasn't allowed that; ask the user to do this step themselves";
+  if (d.byRule) c.why = "(the rule you set for this site)";
+  else if (d.held) c.why = "because it reads as deleting, paying or sending and the user hasn't allowed that; ask the user to do this step themselves";
   else if (!d.accept && !d.asked) c.why = `because the page needs the answer at once here. To answer OK, repeat the action with dialog: "accept"${d.type === "prompt" ? " and dialog_text" : ""}`;
   return answeredNote(d, c);
 }
@@ -2282,18 +2319,27 @@ function dialogCall(action, opts) {
 
 // Runs in the page, next to the console hook. Outside an agent's action every
 // call goes straight to the browser's own dialog.
-function dialogHook() {
+function dialogHook(arm) {
   const mark = Symbol.for("tether.dialogs");
-  if (window[mark]) return;
+  if (window[mark]) {
+    if (arm) window[mark].arm(arm);
+    return;
+  }
   const real = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
   const st = { until: 0, answer: null, text: null, rule: null, risky: null, leave: false, log: [] };
   const on = () => Date.now() < st.until;
+  // The user's rule for the site wins; with none, the agent's answer, but not
+  // OK to a box that reads as deleting, paying or sending.
   const decide = (type, message, def) => {
-    let accept = (st.answer || st.rule) === "accept";
-    const held = accept && st.answer && !st.rule && st.risky && new RegExp(st.risky, "i").test(String(message));
-    if (held) accept = false;
-    const text = type === "prompt" && accept ? String(st.text ?? def ?? "") : null;
-    st.log.push({ type, message: String(message ?? "").slice(0, 500), accept, text, asked: !!(st.answer || st.rule), held: !!held, defaultPrompt: def });
+    let accept, held = false;
+    if (st.rule) accept = st.rule === "accept";
+    else {
+      accept = st.answer === "accept";
+      held = accept && !!st.risky && new RegExp(st.risky, "i").test(String(message));
+      if (held) accept = false;
+    }
+    const text = type === "prompt" && accept ? String((st.rule ? null : st.text) ?? def ?? "") : null;
+    st.log.push({ type, message: String(message ?? "").slice(0, 500), accept, text, asked: !!(st.answer || st.rule), byRule: !!st.rule, held, defaultPrompt: def });
     if (st.log.length > 20) st.log.shift();
     return { accept, text };
   };
@@ -2309,19 +2355,29 @@ function dialogHook() {
     value: {
       arm(o) { Object.assign(st, { until: o.until, answer: o.answer || null, text: o.text ?? null, rule: o.rule || null, risky: o.risky || null }); return true; },
       take(o) { st.until = Math.min(st.until, o.until); return st.log.splice(0); },
-      // The page's beforeunload listeners still run, but can't hold the page:
-      // preventDefault and returnValue do nothing on that event from now on.
-      leave() {
-        if (st.leave) return true;
-        st.leave = true;
-        window.onbeforeunload = null;
-        const pd = Event.prototype.preventDefault;
-        Event.prototype.preventDefault = function preventDefault() { if (this.type !== "beforeunload") return pd.call(this); };
-        for (const proto of [window.BeforeUnloadEvent?.prototype, Event.prototype]) {
-          const d = proto && Object.getOwnPropertyDescriptor(proto, "returnValue");
-          if (!d?.set) continue;
-          Object.defineProperty(proto, "returnValue", { configurable: true, enumerable: d.enumerable, get() { return d.get.call(this); }, set(v) { if (this.type !== "beforeunload") d.set.call(this, v); } });
+      // For the next o.ms the page's beforeunload listeners still run, but
+      // can't hold the page: preventDefault and returnValue do nothing on that
+      // event. If the page is still here afterwards (a download, a #hash, a
+      // failed load), its own "Leave site?" protection comes back.
+      leave(o) {
+        clearTimeout(st.leave);
+        if (!st.undo) {
+          const undo = [];
+          const obu = window.onbeforeunload;
+          window.onbeforeunload = null;
+          undo.push(() => { if (window.onbeforeunload === null) window.onbeforeunload = obu; });
+          const pd = Event.prototype.preventDefault;
+          Event.prototype.preventDefault = function preventDefault() { if (this.type !== "beforeunload") return pd.call(this); };
+          undo.push(() => { Event.prototype.preventDefault = pd; });
+          for (const proto of [window.BeforeUnloadEvent?.prototype, Event.prototype]) {
+            const d = proto && Object.getOwnPropertyDescriptor(proto, "returnValue");
+            if (!d?.set) continue;
+            Object.defineProperty(proto, "returnValue", { configurable: true, enumerable: d.enumerable, get() { return d.get.call(this); }, set(v) { if (this.type !== "beforeunload") d.set.call(this, v); } });
+            undo.push(() => Object.defineProperty(proto, "returnValue", d));
+          }
+          st.undo = () => { for (const f of undo.reverse()) f(); st.undo = null; };
         }
+        st.leave = setTimeout(() => st.undo?.(), o?.ms || 5000);
         return true;
       },
       warns() {
@@ -2332,6 +2388,7 @@ function dialogHook() {
       },
     },
   });
+  if (arm) window[mark].arm(arm);
 }
 
 // ---------------------------------------------------------------- uploads
@@ -2875,9 +2932,9 @@ async function sized(tabId, data, maxSide) {
 // reset, or until the debugger lets go of the tab (end of the session).
 
 const DEVICES = {
-  "iPhone 15": { width: 393, height: 852, scale: 3, mobile: true, touch: true, ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPhone" },
-  "Pixel 8": { width: 412, height: 915, scale: 2.625, mobile: true, touch: true, ua: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36", platform: "Linux armv8l" },
-  iPad: { width: 820, height: 1180, scale: 2, mobile: true, touch: true, ua: "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPad" },
+  "iPhone 15": { width: 393, height: 852, scale: 3, mobile: true, touch: true, ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPhone", meta: { brands: [], platform: "iOS", platformVersion: "17.5", architecture: "", model: "iPhone", mobile: true } },
+  "Pixel 8": { width: 412, height: 915, scale: 2.625, mobile: true, touch: true, ua: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36", platform: "Linux armv8l", meta: { brands: [{ brand: "Chromium", version: "126" }, { brand: "Google Chrome", version: "126" }, { brand: "Not/A)Brand", version: "8" }], platform: "Android", platformVersion: "14.0.0", architecture: "", model: "Pixel 8", mobile: true } },
+  iPad: { width: 820, height: 1180, scale: 2, mobile: true, touch: true, ua: "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPad", meta: { brands: [], platform: "iOS", platformVersion: "17.5", architecture: "", model: "iPad", mobile: true } },
   laptop: { width: 1280, height: 800, scale: 1, mobile: false, touch: false },
 };
 const NETWORKS = {
@@ -2895,7 +2952,6 @@ async function emulate(tabId, p) {
   if (p.reset) {
     await cdp(tabId, "Emulation.clearDeviceMetricsOverride").catch(() => {});
     await cdp(tabId, "Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
-    await cdp(tabId, "Emulation.setEmitTouchEventsForMouse", { enabled: false }).catch(() => {});
     await cdp(tabId, "Emulation.setUserAgentOverride", { userAgent: "" }).catch(() => {});
     await cdp(tabId, "Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }).catch(() => {});
     await cdp(tabId, "Emulation.clearGeolocationOverride").catch(() => {});
@@ -2919,12 +2975,16 @@ async function emulate(tabId, p) {
   }
   const ua = p.userAgent ?? dev?.ua;
   if (ua) {
-    await cdp(tabId, "Emulation.setUserAgentOverride", { userAgent: ua, ...(dev?.platform && !p.userAgent ? { platform: dev.platform } : {}) });
+    // A built-in device also says it is a phone in navigator.userAgentData
+    // and the Sec-CH-UA-* headers, to match the user agent.
+    const own = dev?.meta && !p.userAgent;
+    await cdp(tabId, "Emulation.setUserAgentOverride", { userAgent: ua, ...(own ? { platform: dev.platform, userAgentMetadata: dev.meta } : {}) });
     cur.ua = ua;
     notes.push("Reload the page (navigate with action reload) so the site sees the new browser from its first request.");
   }
   if (p.network) {
-    const n = typeof p.network === "string" ? NETWORKS[p.network] : { offline: false, latency: p.network.latency ?? 0, downloadThroughput: ((p.network.down_kbps ?? -8) * 1000) / 8, uploadThroughput: ((p.network.up_kbps ?? -8) * 1000) / 8, label: `${p.network.latency ?? 0} ms, ${p.network.down_kbps ?? "any"} kbps down` };
+    const bytes = (kbps) => (kbps == null ? -1 : (kbps * 1000) / 8); // -1: no limit
+    const n = typeof p.network === "string" ? NETWORKS[p.network] : { offline: false, latency: p.network.latency ?? 0, downloadThroughput: bytes(p.network.down_kbps), uploadThroughput: bytes(p.network.up_kbps), label: `${p.network.latency ?? 0} ms, ${p.network.down_kbps ?? "any"} kbps down` };
     if (p.network === "none") {
       await cdp(tabId, "Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
       delete cur.network;
@@ -3002,22 +3062,30 @@ async function savePdf(tabId, p) {
     const status = await api.tabs.saveAsPDF({ toFileName: p.filename || undefined, orientation: p.landscape ? 1 : 0, shrinkToFit: true, showBackgroundColors: p.background !== false, showBackgroundImages: p.background !== false });
     return { kind: "dialog", status };
   }
-  return { kind: "images", images: await pageImages(tabId), fallback: !p.asImage };
+  const { images, truncated } = await pageImages(tabId);
+  return { kind: "images", images, truncated, maxPages: PDF_MAX_PAGES, fallback: !p.asImage };
 }
 
-// The whole page as JPEGs about one A4 page tall each.
+// The whole page as JPEGs about one A4 page tall each, up to PDF_MAX_PAGES.
 async function pageImages(tabId) {
   const [{ result: m }] = await api.scripting.executeScript({ target: { tabId }, func: () => ({ w: innerWidth, h: innerHeight, sh: Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight || 0), y: scrollY, x: scrollX }) });
   const pageH = Math.round(m.w * 1.414);
   const total = Math.min(m.sh, pageH * PDF_MAX_PAGES);
+  const images = await pageShots(tabId, m, pageH, total);
+  return { images, truncated: m.sh > total };
+}
+
+async function pageShots(tabId, m, pageH, total) {
   const out = [];
   await toContent(tabId, { cmd: "pill", hidden: true }).catch(() => {});
   try {
     if (state.cdp.has(tabId)) {
-      const r = await cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 82, captureBeyondViewport: true, clip: { x: 0, y: 0, width: m.w, height: total, scale: 1 } });
-      const bmp = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + r.data)).blob());
-      const k = bmp.width / m.w;
-      for (let y = 0; y < total; y += pageH) out.push(await crop(bmp, 0, y * k, bmp.width, Math.min(pageH, total - y) * k));
+      // One capture per page: Chrome can't capture a surface much taller than
+      // 16384 device pixels, so one shot of a long page repeats or goes blank.
+      for (let y = 0; y < total; y += pageH) {
+        const r = await cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 82, captureBeyondViewport: true, clip: { x: 0, y, width: m.w, height: Math.min(pageH, total - y), scale: 1 } });
+        out.push(await jpegInfo(r.data));
+      }
       return out;
     }
     if (IS_FIREFOX) {
