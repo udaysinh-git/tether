@@ -36,6 +36,12 @@ const wideRows = Array.from({ length: 200 }, (_, i) => (i % 25 === 7 ? i - 1 : i
 const poolRows = Array.from({ length: 240 }, (_, i) => (i % 10 === 3 ? i - 1 : i)).map((i) => [`Tea ${i % 6}`, `${i % 4} cups`]);
 const shiftRows = Array.from({ length: 240 }, (_, i) => [`Tea ${Math.floor(i / 25) % 4}`, `${Math.floor(i / 50) % 2} cups`]);
 const growRows = Array.from({ length: 90 }, (_, i) => (i % 10 === 3 ? i - 1 : i)).map((i) => [`Chai ${i % 6}`, `${i % 4} cups`]);
+// Rows that read the same next to each other (every 10th copies the one
+// before) and 12 rows apart, and long runs of one row, for lists whose
+// rows move between reads. Slow is a feed that takes 1.2 s per batch.
+const redrawRows = Array.from({ length: 200 }, (_, i) => (i % 10 === 3 ? i - 1 : i)).map((i) => [`Mug ${i % 6}`, `${i % 4} cups`]);
+const followRows = Array.from({ length: 200 }, (_, i) => [`Pot ${Math.floor(i / 20) % 3}`, `${Math.floor(i / 60) % 2} lids`]);
+const slowRows = Array.from({ length: 80 }, (_, i) => (i % 10 === 3 ? i - 1 : i)).map((i) => [`Jar ${i % 6}`, `${i % 4} kg`]);
 // A grid shaped like AG Grid's: only the rows and the columns in view are
 // drawn, header cells included; rows carry aria-rowindex, cells
 // aria-colindex; the first column is pinned with position: sticky and a
@@ -64,6 +70,39 @@ function wdraw() {
   for (let i = a; i < b; i++) row(i + 2, 30 + i * 30, 'gridcell', (c) => W[i][c]);
 }
 wdraw(); wv.addEventListener('scroll', () => (${slow} ? setTimeout(wdraw, 150) : wdraw()));
+</script>`;
+
+// The same kind of grid with a row of group headers over the column
+// headers (each group cell spans five columns with aria-colspan, drawn while
+// any of its columns is) and full-width rows: a row element with text and no
+// cells, as AG Grid draws group and detail rows. Every 30th row is one.
+const groupCols = wideCols.map((c, x) => `G${Math.floor(x / 5) + 1} / ${c}`);
+const groupRows = Array.from({ length: 120 }, (_, i) => (i % 30 === 10 ? [`Section ${i}`, ...Array(19).fill("")] : wideCols.map((_, c) => (c ? `${i}.${c}` : `Acct ${i}`))));
+const groupPage = `<!doctype html><title>Groups</title><h1>Groups</h1>
+<div role="treegrid" aria-label="Budget" aria-colcount="20" aria-rowcount="122">
+<div id="gv" style="height:270px;width:430px;overflow:auto"><div id="gc" style="position:relative;width:2000px;height:3660px"></div></div></div>
+<script>
+const W = ${JSON.stringify(groupRows)}, H = ${JSON.stringify(wideCols)}, gv = document.getElementById('gv'), gc = document.getElementById('gc');
+function gdraw() {
+  const a = Math.max(0, Math.floor(gv.scrollTop / 30) - 1), b = Math.min(W.length, Math.floor(gv.scrollTop / 30) + 9);
+  const c0 = Math.max(1, Math.floor((gv.scrollLeft + 100) / 100)), c1 = Math.min(19, Math.floor((gv.scrollLeft + gv.clientWidth - 1) / 100));
+  gc.textContent = '';
+  const row = (idx, top, sticky) => { const r = document.createElement('div'); r.setAttribute('role', 'row'); r.setAttribute('aria-rowindex', idx); r.style.cssText = sticky ? 'position:sticky;z-index:2;height:30px;width:2000px;background:#ddd;top:' + top + 'px' : 'position:absolute;left:0;top:' + top + 'px;height:30px;width:2000px'; gc.append(r); return r; };
+  const cell = (r, role, c, text, span) => { const d = document.createElement('div'); d.setAttribute('role', role); d.setAttribute('aria-colindex', c + 1); if (span) d.setAttribute('aria-colspan', span); d.textContent = text; d.style.cssText = c ? 'position:absolute;top:0;left:' + c * 100 + 'px;width:' + (span || 1) * 100 + 'px' : 'position:sticky;left:0;width:' + (span || 1) * 100 + 'px;height:30px;z-index:1;background:#eee'; r.append(d); };
+  const g = row(1, 0, true);
+  for (let k = 0; k < 4; k++) if (k === 0 || (c1 >= k * 5 && c0 <= k * 5 + 4)) cell(g, 'columnheader', k * 5, 'G' + (k + 1), 5);
+  const h = row(2, 30, true);
+  cell(h, 'columnheader', 0, H[0]);
+  for (let c = c0; c <= c1; c++) cell(h, 'columnheader', c, H[c]);
+  for (let i = a; i < b; i++) {
+    const r = row(i + 3, 60 + i * 30);
+    r.setAttribute('row-index', i);
+    if (W[i][0].startsWith('Section')) { r.innerHTML = '<div role="presentation"><div class="fw">' + W[i][0] + '</div></div>'; continue; }
+    cell(r, 'gridcell', 0, W[i][0]);
+    for (let c = c0; c <= c1; c++) cell(r, 'gridcell', c, W[i][c]);
+  }
+}
+gdraw(); gv.addEventListener('scroll', gdraw);
 </script>`;
 
 const pages = {
@@ -157,6 +196,7 @@ fmore(); df.addEventListener('scroll', () => { if (df.scrollTop + df.clientHeigh
 </script>`,
   "/wide": widePage(false),
   "/wideslow": widePage(true),
+  "/groups": groupPage,
   // Lists with no row numbers that reuse their row elements. Pool keeps 14
   // elements and gives one whose row scrolled away to a row coming in;
   // in Shift, element k always shows row first + k, so all of them move
@@ -185,6 +225,39 @@ const gv = document.getElementById('gv'), gb = document.getElementById('gb'), gl
 function gmore() { for (let i = 0; i < 15 && gn < G.length; i++, gn++) { const d = document.createElement('div'); d.className = 'grow'; d.style.height = '30px'; fill(d, G[gn]); gl.append(d); } big = !big; gb.style.height = big ? '380px' : '20px'; }
 gmore(); gv.addEventListener('scroll', () => { if (gv.scrollTop + gv.clientHeight >= gv.scrollHeight - 5) setTimeout(gmore, 100); });
 </script>`,
+  // Lists whose rows move between reads. Redraw makes new row elements on
+  // every draw while a banner above the list changes height; Follow keeps
+  // 12 elements that all move down with the scroll (element k shows row
+  // first + k) while the space below the list changes height.
+  "/moving": `<!doctype html><title>Moving</title><h1>Moving</h1>
+<h2>Redraw</h2><div id="av" style="height:240px;overflow:auto;overflow-anchor:none"><div id="ab" style="height:20px">Banner</div><div id="ai" style="position:relative;height:6000px"></div></div>
+<h2>Follow</h2><div id="fv" style="height:240px;overflow:auto;overflow-anchor:none"><div id="fi" style="height:6000px;box-sizing:border-box"></div><div id="ff" style="height:10px">End</div></div>
+<script>
+const A = ${JSON.stringify(redrawRows)}, F = ${JSON.stringify(followRows)};
+const fill = (d, r) => { d.innerHTML = '<span class="what">' + r[0] + '</span> <span class="qty">' + r[1] + '</span>'; };
+const av = document.getElementById('av'), ab = document.getElementById('ab'), ai = document.getElementById('ai'); let at = 0;
+function adraw() {
+  if (av.scrollTop < 4000) ab.style.height = [20, 200, 77, 140][at++ % 4] + 'px';
+  const first = Math.floor((av.scrollTop - ab.offsetHeight) / 30), a = Math.max(0, first - 8), b = Math.min(A.length, first + 10);
+  ai.textContent = '';
+  for (let i = a; i < b; i++) { const d = document.createElement('div'); d.className = 'arow'; d.style.cssText = 'position:absolute;left:0;right:0;height:30px;top:' + i * 30 + 'px'; fill(d, A[i]); ai.append(d); }
+}
+adraw(); av.addEventListener('scroll', adraw);
+const fv = document.getElementById('fv'), fi = document.getElementById('fi'), ff = document.getElementById('ff'), fk = []; let ft = 0;
+for (let k = 0; k < 12; k++) { const d = document.createElement('div'); d.className = 'frow'; d.style.height = '30px'; fi.append(d); fk.push(d); }
+function fdraw() { const a = Math.min(Math.max(0, Math.floor(fv.scrollTop / 30) - 1), F.length - 12); fi.style.paddingTop = a * 30 + 'px'; fk.forEach((d, k) => fill(d, F[a + k])); ff.style.height = [10, 300, 60][ft++ % 3] + 'px'; }
+fdraw(); fv.addEventListener('scroll', fdraw);
+</script>`,
+  "/slow": `<!doctype html><title>Slow</title><h1>Slow</h1><h2>Jars</h2><div id="sf" style="height:200px;overflow:auto"></div>
+<script>
+const SL = ${JSON.stringify(slowRows)}, sf = document.getElementById('sf'); let sn = 0, busy = false;
+function smore() { for (let i = 0; i < 10 && sn < SL.length; i++, sn++) { const d = document.createElement('div'); d.className = 'jrow'; d.style.height = '40px'; d.innerHTML = '<b class="jar">' + SL[sn][0] + '</b> <i class="kg">' + SL[sn][1] + '</i>'; sf.append(d); } busy = false; }
+smore(); sf.addEventListener('scroll', () => { if (!busy && sf.scrollTop + sf.clientHeight >= sf.scrollHeight - 5) { busy = true; setTimeout(smore, 1200); } });
+</script>`,
+  // Cards whose own children (tags) repeat, and a row of chips.
+  "/cards": `<!doctype html><title>Cards</title><h1>Shop</h1><h2>Cards</h2><ul class="cards">
+${["Alpha", "Beta", "Gamma"].map((n) => `<li class="card" onclick=""><b class="nm">${n}</b> <span class="tag">red</span><span class="tag">big</span><span class="tag">new</span><span class="tag">${n.length} left</span></li>`).join("\n")}</ul>
+<h2>Chips</h2><div class="chips"><span class="chip">one</span><span class="chip">two</span><span class="chip">three</span><span class="chip">four</span></div>`,
   "/pagefeed": `<!doctype html><title>Page feed</title><h1>Page feed</h1><div id="pf"></div><footer style="height:300px">Footer</footer>
 <script>
 let n = 0; const pf = document.getElementById('pf');
@@ -397,6 +470,21 @@ try {
       const after = await warns();
       ok(during === false && after === true && (await ev("typeof window.onbeforeunload")) === "function", `leave only holds for a moment (warns ${during} during, ${after} after)`);
       await ev("window.dirty = false; window.onbeforeunload = null");
+
+      // A box the page opens with no action running is the browser's own,
+      // which only the user can close here: the agent is told at once.
+      await wait(1600);
+      await ev("setTimeout(() => { window.late2 = confirm('Ship it now?'); }, 50)");
+      await wait(400);
+      const t0 = Date.now();
+      t = await call("snapshot");
+      const took = Date.now() - t0;
+      ok(t.r.isError && /confirm box: “Ship it now\?”/.test(t.text) && /only the user can answer it/.test(t.text) && took < 3000, `a box the page opens on its own fails the next call at once and says why (${took} ms)`);
+      const closing = call("wait_for_user", { timeout_seconds: 20 });
+      await wait(500);
+      await lastDialog?.accept();
+      t = await closing;
+      ok(/“Ship it now\?” is closed: the user answered OK/.test(t.text) && (await ev("window.late2")) === true, "wait_for_user returns when the user closes it, and calls work again");
     }
 
     if (TRUSTED) {
@@ -429,7 +517,7 @@ try {
     let t = await call("extract_table");
     ok(/table “Invoices”: 4 rows; Number, Number link, Date, Total/.test(t.text), "a real table is listed with its caption, rows and columns");
     ok(/“People”: 2 rows; Name, Role/.test(t.text), "an ARIA grid is listed");
-    const lists = t.text.split("\n").filter((l) => / list /.test(l));
+    const lists = t.text.split("\n").filter((l) => / list[ :]/.test(l));
     ok(lists.some((l) => /4 rows; title, title link, Price, stock/.test(l)), `a card list gets columns from its classes and its labels (${lists.join(" / ")})`);
     const tref = t.text.match(/(e\d+) table “Invoices”/)?.[1];
     t = await call("extract_table", { ref: tref, format: "json" });
@@ -543,6 +631,62 @@ try {
       ok(same(a, want) && same(b, want), `${how}: identical rows kept, none doubled, the same on a second read (${a.length} and ${b.length} of ${want.length})`);
     }
 
+    // Rows that move between reads with nothing on the element to follow:
+    // new elements each draw while a banner above changes height, and
+    // reused elements that all move down while the content height changes.
+    await tab.goto(site + "/moving");
+    await wait(300);
+    t = await call("extract_table");
+    const moving = t;
+    for (const [name, want, how] of [["Redraw", redrawRows, "new row elements on every draw while a banner above the list changes height"], ["Follow", followRows, "reused row elements that all move with the scroll while the content height changes"]]) {
+      const r = refOf(moving, new RegExp(`“${name}”`));
+      const a = rowsOf(await call("extract_table", { ref: r, scroll_to_end: true, format: "json" }));
+      const b = rowsOf(await call("extract_table", { ref: r, scroll_to_end: true, format: "json" }));
+      ok(same(a, want) && same(b, want), `${how}: identical rows kept, none doubled, the same on a second read (${a.length} and ${b.length} of ${want.length})`);
+    }
+
+    // A feed that takes 1.2 s to add each batch comes back whole. Read by a
+    // client whose 6 s timeout would end the call, but which asks for
+    // progress and resets the timeout on it.
+    await tab.goto(site + "/slow");
+    await wait(300);
+    t = await call("extract_table");
+    const slowRef = refOf(t, /“Jars”/);
+    const notes = [], s0 = Date.now();
+    const sr = await client.callTool({ name: "extract_table", arguments: { ref: slowRef, scroll_to_end: true, format: "json" } }, undefined, { timeout: 6000, resetTimeoutOnProgress: true, onprogress: (p) => notes.push(p.message) });
+    const sms = Date.now() - s0;
+    got = rowsOf({ text: sr.content.map((c) => c.text).join("\n") });
+    ok(same(got, slowRows) && sms > 6000, `a feed that loads slowly comes back whole, past a 6 s client timeout that resets on progress (${got.length} of ${slowRows.length} in ${sms} ms)`);
+    ok(notes.some((m) => /^Read \d+ rows so far \(\d+ s\)$/.test(m)), `the progress says how many rows were read (${notes.join("; ")})`);
+
+    // The end of a list that draws only the rows near the screen costs no
+    // more than a short wait; one with aria-rowcount, none.
+    await tab.goto(site + "/dupes");
+    await wait(300);
+    const e0 = Date.now();
+    t = await call("extract_table", { ref: refOf(await call("extract_table"), /“Virtual”/), scroll_to_end: true, format: "json" });
+    const vms = Date.now() - e0;
+    ok(same(rowsOf(t), dupeRows) && vms < 6000, `a virtualised list of ${dupeRows.length} rows is read in ${vms} ms`);
+
+    // A list named by the heading before it only when nothing else sits between.
+    await tab.goto(site + "/tables");
+    await wait(300);
+    t = await call("extract_table");
+    ok(/list “Results”: 4 rows/.test(t.text) && t.text.split("\n").some((l) => / list: 10 rows; who, msg/.test(l)), `a heading names the list right after it, not a second list after that one (${t.text.split("\n").filter((l) => / list/.test(l)).join(" / ")})`);
+
+    // A ref on a card whose tags repeat reads the cards; a ref on a row of
+    // chips that is no list's item reads the chips.
+    await tab.goto(site + "/cards");
+    await wait(300);
+    t = await call("extract_table");
+    ok(/list “Cards”: 3 rows/.test(t.text) && !/: 4 rows; tag/.test(t.text) && /list “Chips”: 4 rows/.test(t.text), `cards are listed once, not each card as a list of its tags (${t.text.split("\n").slice(1).join(" / ")})`);
+    const chipRef = refOf(t, /“Chips”/);
+    const cardSnap = (await call("snapshot")).text;
+    t = await call("extract_table", { ref: refIn(cardSnap, 'clickable "Beta'), format: "json" });
+    ok(/list “Cards”: 3 rows/.test(t.text) && rowsOf(t).map((r) => r.split("|")[0]).join() === "Alpha,Beta,Gamma", "a ref on one card reads the list of cards");
+    t = await call("extract_table", { ref: chipRef, format: "json" });
+    ok(/list “Chips”: 4 rows/.test(t.text) && same(rowsOf(t), [["one"], ["two"], ["three"], ["four"]]), "a ref on a row of chips reads the chips");
+
     // A grid that draws only the rows and columns in view, AG Grid style.
     const { tableSummary } = await import("../host/tables.js");
     const keysOf = (t) => { const f = t.text.match(/^(.*\.json)$/m)?.[1]; try { return Object.keys((f ? JSON.parse(fs.readFileSync(f, "utf8")) : JSON.parse(t.text.slice(t.text.indexOf("["))))[0] || {}); } catch { return []; } };
@@ -568,6 +712,21 @@ try {
     ok(short.cut > 0 && short.columns.length < 20 && /cut short after \d+ s of scrolling[^\n]*\. Only \d+ of its 20 columns are here: time ran out while scrolling sideways/.test(tableSummary(short)), `out of time before any row was read across: the columns so far, and the summary says so (${short.columns?.length} columns; ${tableSummary(short)})`);
     const part = await sw.evaluate(({ id, ref }) => chrome.tabs.sendMessage(id, { cmd: "tables", ref, scrollToEnd: true, maxRows: 5000, budgetMs: 3000 }), { id: tabId, ref: sw2 });
     ok(part.cut > 0 && part.columns.length === 20 && part.rows.length > 5 && part.rows.length < 200 && part.rows.every((r, i) => r.join("|") === wideRows[i].join("|")) && !part.columnsOf, `out of time part way down: only rows read across in full come back (${part.rows?.length} rows, ${part.columns?.length} columns, cut ${part.cut}, first wrong row ${part.rows?.findIndex((r, i) => r.join("|") !== wideRows[i].join("|"))})`);
+
+    // Group headers over the columns, and full-width rows, as AG Grid draws them.
+    await tab.goto(site + "/groups");
+    await wait(300);
+    t = await call("extract_table");
+    const gref = refOf(t, /Budget/);
+    ok(/table “Budget”: \d+ rows; G1 \/ Account, G1 \/ M1, /.test(t.text), `columns under a group header read "Group / Column" (${t.text.split("\n")[1]})`);
+    await ev("document.getElementById('gv').scrollTop = 240");
+    await wait(200);
+    t = await call("extract_table", { ref: gref, format: "json" });
+    got = rowsOf(t);
+    ok(got.some((r) => r.startsWith("Section 10|")),"a full-width row is read, its text in the first column");
+    t = await call("extract_table", { ref: gref, scroll_to_end: true, format: "json" });
+    got = rowsOf(t);
+    ok(same(got, groupRows) && keysOf(t).join() === groupCols.join(), `scroll_to_end reads a grouped grid sideways and down: every column named "Group / Column", full-width rows kept (${got.length} of ${groupRows.length} rows, ${keysOf(t).length} columns)`);
 
     await tab.goto(site + "/layout");
     await wait(300);
@@ -645,9 +804,17 @@ try {
       await call("emulate", { device: "Pixel 8" });
       await call("navigate", { action: "reload" });
       i = await info();
-      ok(i.mobile === true && i.platform === "Android" && i.ua === "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36", `Pixel 8 sends Chrome 158's reduced user agent and says Android in userAgentData (${i.platform})`);
-      const hints = await ev("navigator.userAgentData.getHighEntropyValues(['model', 'platformVersion']).then((h) => ({ model: h.model, version: h.platformVersion, brands: h.brands.map((b) => b.brand + ' ' + b.version).join(', '), platform: navigator.platform }))");
-      ok(hints.model === "Pixel 8" && hints.version === "17.0.0" && /Google Chrome 158/.test(hints.brands) && hints.platform === "Linux armv81", `Pixel 8: the model and Android 17 are in the client hints, as on a real phone (${hints.model}, ${hints.version}, ${hints.brands}, ${hints.platform})`);
+      // The phone's Chrome is the browser's own version, with the brands that
+      // Chrome of that version sends.
+      const own = await sw.evaluate(async () => ({ brands: navigator.userAgentData.brands, full: (await navigator.userAgentData.getHighEntropyValues(["fullVersionList"])).fullVersionList, major: navigator.userAgent.match(/Chrome\/(\d+)/)[1] }));
+      ok(i.mobile === true && i.platform === "Android" && i.ua === `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${own.major}.0.0.0 Mobile Safari/537.36`, `Pixel 8 sends the reduced user agent of the browser's own Chrome ${own.major} and says Android in userAgentData (${i.ua})`);
+      const hints = await ev("navigator.userAgentData.getHighEntropyValues(['model', 'platformVersion', 'fullVersionList']).then((h) => ({ model: h.model, version: h.platformVersion, brands: h.brands, full: h.fullVersionList, platform: navigator.platform }))");
+      ok(hints.model === "Pixel 8" && hints.version === "17.0.0" && hints.platform === "Linux armv81", `Pixel 8: the model and Android 17 are in the client hints, as on a real phone (${hints.model}, ${hints.version}, ${hints.platform})`);
+      const said = (l) => l.map((b) => `${b.brand} ${b.version}`).join(", ");
+      const chrome = hints.brands.find((b) => b.brand === "Google Chrome"), chromium = hints.brands.find((b) => b.brand === "Chromium");
+      ok(hints.brands.length === 3 && chrome?.version === own.major && chromium?.version === own.major && own.brands.every((b) => hints.brands.some((x) => x.brand === b.brand && x.version === b.version)), `Pixel 8's brands are Chrome ${own.major}'s: the browser's own Chromium and Not A Brand entries plus Google Chrome (${said(hints.brands)}; the browser says ${said(own.brands)})`);
+      const ownFull = own.full.find((b) => b.brand === "Chromium").version;
+      ok(hints.full.find((b) => b.brand === "Google Chrome")?.version === ownFull && hints.full.find((b) => b.brand === "Chromium")?.version === ownFull, `and the full version list says the browser's own ${ownFull} (${said(hints.full)})`);
       await sw.evaluate(async (id) => { await unshare(id); await share(id); }, tabId);
       await wait(1200);
       const left = await sw.evaluate((id) => emulating.has(id), tabId);

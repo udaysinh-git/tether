@@ -44,6 +44,19 @@ window.secret = 42;
 document.addEventListener('keydown', e => { window.lastKey = e.key; });
 </script></body></html>`;
 
+// Inline svgs: icon buttons, a labelled logo, a chart with shapes, text and
+// a link and a clickable dot inside, a link around an icon, a hidden one.
+const icons = `<!doctype html><title>Icons</title><h1>Report</h1>
+<button onclick="window.closed = 1"><svg viewBox="0 0 10 10" width="16" height="16"><title>Close</title><path d="M0 0L10 10M10 0L0 10" stroke="#000"/></svg></button>
+<button><svg aria-label="Search" viewBox="0 0 10 10" width="16" height="16"><circle cx="5" cy="5" r="4" fill="none" stroke="#000"/></svg></button>
+<p>Made by <svg role="img" aria-label="Acme logo" width="60" height="20"><text x="0" y="15">ACME</text></svg> in Pune.</p>
+<svg width="320" height="160"><style>.bar { fill: #888 }</style><title>Sales by month</title>
+${["Jan", "Feb", "Mar", "Apr", "May", "Jun"].map((m, i) => `<rect class="bar" x="${i * 50}" y="${120 - i * 15}" width="40" height="${i * 15 + 10}"/><text x="${i * 50}" y="150">${m}</text>`).join("")}
+<text x="0" y="12">Sales 2026</text><a href="/two#q1"><text x="200" y="12">Q1 report</text></a><circle cx="300" cy="20" r="8" onclick="window.dot = (window.dot || 0) + 1"/></svg>
+<a href="/two#home"><svg width="16" height="16"><title>Home</title><path d="M0 8L8 0L16 8"/></svg></a>
+<svg width="10" height="10" aria-hidden="true"><text y="9">hidden</text></svg>
+<p>End.</p>`;
+
 const srv = http
   .createServer((req, res) => {
     if (req.url === "/api") {
@@ -56,7 +69,7 @@ const srv = http
       return;
     }
     res.setHeader("content-type", "text/html");
-    res.end(req.url.startsWith("/two") ? "<title>Docs</title><h1>Docs page</h1>" : page);
+    res.end(req.url.startsWith("/two") ? "<title>Docs</title><h1>Docs page</h1>" : req.url.startsWith("/icons") ? icons : page);
   })
   .listen(0);
 const site = `http://127.0.0.1:${srv.address().port}`;
@@ -330,6 +343,22 @@ try {
   await call("end_session", { tab: curTab });
   t = await call("list_tabs");
   ok(!t.text.includes("private"), "end_session with a tab stops sharing it");
+
+  // ---- inline svgs in the outline: names kept, shapes and chart text left
+  // out, everything clickable inside one still has a ref
+  await call("navigate", { tab: handle, url: site + "/icons" });
+  t = await call("snapshot", { tab: handle });
+  const svgSnap = t.text;
+  ok(/button "Close" \[e\d+\]/.test(svgSnap) && /button "Search" \[e\d+\]/.test(svgSnap), "an icon button is named by its svg's title or aria-label");
+  ok(/img "Acme logo"/.test(svgSnap) && /img "Sales by month"/.test(svgSnap), "a labelled svg shows as an img with its name");
+  ok(!/\.bar|fill: #888|Jan|Sales 2026|ACME|hidden/.test(svgSnap), "svg styles, shape text and hidden svgs stay out of the outline");
+  ok(/link "Q1 report" \[e\d+\] -> \/two#q1/.test(svgSnap) && /clickable "" \[e\d+\]|clickable "[^"]*" \[e\d+\]/.test(svgSnap) && /link "Home" \[e\d+\] -> \/two#home/.test(svgSnap), "a link and a clickable shape inside an svg, and a link around one, keep their refs");
+  const dotRef = svgSnap.match(/clickable "[^"]*" \[(e\d+)\]/)?.[1];
+  await call("click", { tab: handle, ref: dotRef });
+  ok((await tab.evaluate("window.dot")) === 1, "clicking a shape inside an svg runs its handler");
+  t = await call("click", { tab: handle, ref: svgSnap.match(/link "Q1 report" \[(e\d+)\]/)?.[1] });
+  await wait(500);
+  ok(tab.url().endsWith("/two#q1"), "clicking a link inside an svg follows it");
 
   // Bypass: answer the prompt as the user would.
   const promptPage = ctx.waitForEvent("page", { predicate: (p) => p.url().includes("prompt.html"), timeout: 15000 });

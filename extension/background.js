@@ -533,20 +533,35 @@ function resumeTab(tabId, resumed = true) {
 }
 
 async function waitUser(tabId, { agent, message, timeout = 300000, keep = false }) {
+  // A dialog the page showed outside an agent's action, which only the user
+  // can answer (Firefox): this also returns once they close it.
+  const box = openDialogs.get(tabId)?.userOnly ? openDialogs.get(tabId) : null;
   if (message) {
     pauseTab(tabId, { by: "agent", agent, message });
     ring("beacon");
     const t = await api.tabs.update(tabId, { active: true }).catch(() => null);
     if (t) api.windows.update(t.windowId, { focused: true }).catch(() => {});
-  } else if (!state.paused.has(tabId)) {
+  } else if (!state.paused.has(tabId) && !box) {
     return { resumed: true, note: "The tab isn't paused." };
   }
+  const closed = box ? dialogClosed(tabId) : null;
   const resumed = await new Promise((resolve) => {
-    const list = pauseWaiters.get(tabId) || [];
-    list.push(resolve);
-    pauseWaiters.set(tabId, list);
+    if (message || state.paused.has(tabId)) {
+      const list = pauseWaiters.get(tabId) || [];
+      list.push(resolve);
+      pauseWaiters.set(tabId, list);
+    }
+    closed?.pr.then(resolve);
     setTimeout(() => resolve(null), timeout);
   });
+  closed?.off();
+  if (resumed && typeof resumed === "object") {
+    if (!state.shared.has(tabId)) return { resumed: false, note: "The user stopped sharing the tab." };
+    if (message && state.paused.get(tabId)?.by === "agent") resumeTab(tabId, false);
+    const a = resumed.answer;
+    const how = box.type === "alert" || a == null ? "closed it" : `answered ${a ? "OK" : "Cancel"}`;
+    return { resumed: true, note: `The page's ${box.type === "alert" ? "alert" : box.type === "prompt" ? "prompt" : "confirm box"} ${quoteMsg(box.message)} is closed: the user ${how}.` };
+  }
   if (resumed === null) {
     // keep: the caller will come back with wait_for_user, so the message stays up.
     if (message && !keep && state.paused.get(tabId)?.by === "agent") resumeTab(tabId, false);
@@ -1031,6 +1046,7 @@ api.tabs.onRemoved.addListener(async (tabId) => {
   state.applied.delete(tabId);
   state.preview.delete(tabId);
   state.recPaused.delete(tabId);
+  if (openDialogs.get(tabId)?.userOnly) pageDialogSeen(tabId, { open: false });
   for (const m of [lastAct, acting, dialogLater, dialogWaiters, commitWaiters, openDialogs, emulating]) m.delete(tabId);
   if (state.recording.has(tabId)) {
     state.recording.delete(tabId);
@@ -1063,9 +1079,11 @@ api.webNavigation.onCommitted.addListener(async (d) => {
   if (d.frameId === 0) for (const f of commitWaiters.get(d.tabId) || []) f();
   await ready;
   if (d.frameId !== 0) return;
-  // A new document: nothing we inserted survives.
+  // A new document: nothing we inserted survives, and a box the old one
+  // showed is gone with it.
   state.applied.delete(d.tabId);
   state.preview.delete(d.tabId);
+  if (openDialogs.get(d.tabId)?.userOnly) pageDialogSeen(d.tabId, { open: false });
   applyStyles(d.tabId, d.url);
   if (state.shared.has(d.tabId) && !state.cdp.has(d.tabId)) injectConsoleHook(d.tabId, hookArmFor(d.tabId)).then(() => docHolds.get(d.tabId)?.());
 });
@@ -1575,8 +1593,8 @@ function updatePills() {
 
 // arm: options to arm the dialog hook with at once (see hookArmFor).
 function injectConsoleHook(tabId, arm = null) {
-  const run = (func, args = []) => api.scripting.executeScript({ target: { tabId, allFrames: false }, world: "MAIN", injectImmediately: true, func, args }).catch(() => {});
-  return Promise.all([run(consoleHook), run(dialogHook, [arm])]);
+  const run = (func, args = [], world = "MAIN") => api.scripting.executeScript({ target: { tabId, allFrames: false }, world, injectImmediately: true, func, args }).catch(() => {});
+  return Promise.all([run(consoleHook), run(dialogRelay, [], "ISOLATED"), run(dialogHook, [arm])]);
 }
 
 // Firefox: a page's own scripts can run before the hook lands, and what they
@@ -1666,6 +1684,7 @@ async function attachCdp(tabId) {
 // debugger.onDetach doesn't fire for a detach the extension asks for, so what
 // the debugger set up on the tab is forgotten here too.
 function detachCdp(tabId) {
+  if (openDialogs.get(tabId)?.userOnly) pageDialogSeen(tabId, { open: false });
   openDialogs.delete(tabId);
   if (emulating.delete(tabId)) broadcast();
   if (!state.cdp.has(tabId)) return;
@@ -2130,14 +2149,20 @@ async function findElement(tabId, p) {
 // unless it said to leave. Without the debugger (Firefox) a page-world hook
 // answers them as they are asked, since the page waits for the value; it only
 // does so during an agent's action, so the user's own dialogs are untouched.
+// Those go to the browser's real dialog, which only a person can close: the
+// hook tells the background as it opens and closes one (dialogRelay), so the
+// agent hears why the tab is stuck instead of waiting for a call to time out.
+// Firefox's "Leave site?" box is drawn by the browser itself after the page's
+// beforeunload listeners return, so the page isn't held and nothing here sees it.
 
 const DIALOG_ACTIONS = new Set(["click", "clickAt", "hover", "type", "fill", "select", "press", "drag", "navigate", "scroll", "upload", "runJs"]);
 const DIALOG_FREE = new Set(["answerDialog", "screenshot", "waitUser", "network", "networkDetail", "console", "cookies", "downloads", "closeTab", "endSession"]);
 const LEAVE_MS = 5000; // how long the hook's leave() keeps "Leave site?" away
 const DIALOG_AFTER_MS = 1500; // a dialog this soon after an action counts as the action's
 const DIALOG_RISKY = /\b(buy|pay|payment|purchase|checkout|order|send|post|publish|delete|remove|erase|destroy|discard|trash|transfer|withdraw|donate|subscribe|unsubscribe|book|reserve|approve|deactivate|close (my |your |this )?account|cancel|merge|deploy|archive|block|unfollow|share|upgrade|downgrade|renew|overwrite|replace|permanently)\b/i;
-const openDialogs = new Map(); // tabId -> { type, message, defaultPrompt, url, allowed }
+const openDialogs = new Map(); // tabId -> { type, message, defaultPrompt, url, allowed, userOnly }
 const dialogWaiters = new Map(); // tabId -> Set(resolve)
+const dialogClosers = new Map(); // tabId -> Set(resolve(answer)) for a userOnly box
 const dialogLater = new Map(); // tabId -> notes for dialogs answered after an action returned
 const acting = new Map(); // tabId -> { p, method, count, arm } while an agent action runs
 const lastAct = new Map(); // tabId -> { p, method, at, arm } when the last action ended
@@ -2146,6 +2171,7 @@ const quoteMsg = (m) => `“${String(m || "").replace(/\s+/g, " ").trim().slice(
 const DIALOG_NAME = { alert: "an alert", confirm: "a confirm box", prompt: "a prompt", beforeunload: "a “Leave site?” box" };
 
 function dialogOpenNote(d) {
+  if (d.userOnly) return `The page is showing ${DIALOG_NAME[d.type] || "a dialog"}: ${quoteMsg(d.message)}. It opened while no action of yours was running, and ${HAS_CDP ? "without Real input" : "in Firefox"} only the user can answer it. Until it is closed only screenshots, the network log and the console work on this tab: ask the user in chat to answer it, or call wait_for_user, which returns once it is closed.`;
   if (d.type === "beforeunload") return `The page is showing a “Leave site?” box (it may have unsaved changes). Answer it with answer_dialog: accept true leaves the page, false stays.`;
   return `The page is showing ${DIALOG_NAME[d.type] || "a dialog"}: ${quoteMsg(d.message)}. Nothing else works on this tab until it is answered: call answer_dialog with accept true (OK) or false (Cancel)${d.type === "prompt" ? ", and text for what to type" : ""}.`;
 }
@@ -2250,6 +2276,32 @@ function nextDialog(tabId) {
   return { pr, off: () => set.delete(w) };
 }
 
+// The page-world hook let a dialog through to the browser, or it closed (m
+// from dialogRelay). While it is open the page is stuck and calls on the tab
+// fail at once with dialogOpenNote.
+function pageDialogSeen(tabId, m) {
+  if (m.open) {
+    if (!state.shared.has(tabId) || state.cdp.has(tabId)) return;
+    const d = { type: DIALOG_NAME[m.kind] ? m.kind : "alert", message: m.message || "", defaultPrompt: m.defaultPrompt, userOnly: true };
+    openDialogs.set(tabId, d);
+    for (const w of dialogWaiters.get(tabId) || []) w(d);
+    return;
+  }
+  if (!openDialogs.get(tabId)?.userOnly) return;
+  openDialogs.delete(tabId);
+  for (const f of dialogClosers.get(tabId) || []) f({ answer: m.answer });
+  dialogClosers.delete(tabId);
+}
+
+function dialogClosed(tabId) {
+  let w;
+  const pr = new Promise((r) => (w = r));
+  const set = dialogClosers.get(tabId) || new Set();
+  set.add(w);
+  dialogClosers.set(tabId, set);
+  return { pr, off: () => set.delete(w) };
+}
+
 // Runs an action and deals with the dialogs it opens. Returns the action's
 // result with a line per dialog added to its note.
 async function withDialogs(tabId, method, p, fn) {
@@ -2284,7 +2336,7 @@ async function withDialogs(tabId, method, p, fn) {
         res = r.v;
         break;
       }
-      const c = await dialogChoice(tabId, r.d, p, method);
+      const c = r.d.userOnly ? null : await dialogChoice(tabId, r.d, p, method);
       if (!c) {
         // Left open: the action's own call waits behind it, so return now.
         notes.push(dialogOpenNote(r.d));
@@ -2310,6 +2362,7 @@ async function withDialogs(tabId, method, p, fn) {
 async function answerDialog(tabId, p) {
   if (state.shared.get(tabId)?.mode === "read") throw new Error(READ_ONLY_NOTE);
   const d = openDialogs.get(tabId);
+  if (d?.userOnly) throw new Error(dialogOpenNote(d));
   if (!d) throw new Error(state.cdp.has(tabId) ? "No dialog is open on this tab." : `No dialog is waiting. Here Tether answers dialogs while the action runs (the action's result says how); to answer one differently, repeat the action with dialog: "accept" or "dismiss".`);
   if (p.accept && d.type !== "beforeunload" && (await needsUser(tabId, d.message, d.allowed))) {
     throw new Error(`${quoteMsg(d.message)} reads as deleting, paying or sending, so the user answers it: ask them in chat to press OK or Cancel in the box on the page, then carry on.`);
@@ -2334,9 +2387,14 @@ function hookNote(d) {
 }
 
 // Talks to the page-world hook (Firefox, and Chromium without the debugger).
+// At once, even on a page that is still loading: by default the script would
+// wait until the page is idle, which a slow image can put off for as long as
+// it likes, and a real dialog the user hasn't closed puts off forever. Arming
+// installs the hook if the document hasn't got it yet.
 async function pageDialogs(tabId, action, opts = {}) {
   try {
-    const [r] = await api.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: "MAIN", func: dialogCall, args: [action, opts] });
+    const [func, args] = action === "arm" ? [dialogHook, [opts]] : [dialogCall, [action, opts]];
+    const [r] = await api.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: "MAIN", injectImmediately: true, func, args });
     return r?.result;
   } catch {
     return null;
@@ -2347,6 +2405,24 @@ function dialogCall(action, opts) {
   const h = window[Symbol.for("tether.dialogs")];
   if (!h) return null;
   return h[action](opts);
+}
+
+// Runs in the content script's world: passes the hook's word that the browser
+// is showing a dialog, or closed it, to the background. While Firefox shows
+// the dialog the page's own events wait (a postMessage arrives only after it
+// is closed), but an event dispatched before it opens is handled at once and
+// sendMessage gets out.
+function dialogRelay() {
+  if (globalThis.__tetherDialogRelay) return;
+  globalThis.__tetherDialogRelay = true;
+  const rt = (globalThis.browser || globalThis.chrome).runtime;
+  window.addEventListener("tether:dialog", (e) => {
+    let d;
+    try { d = JSON.parse(e.detail); } catch { return; }
+    if (!d || typeof d !== "object") return;
+    const m = { type: "pageDialog", open: !!d.open, kind: String(d.type || ""), message: String(d.message ?? "").slice(0, 500), defaultPrompt: d.defaultPrompt == null ? undefined : String(d.defaultPrompt), answer: typeof d.answer === "boolean" ? d.answer : undefined };
+    try { Promise.resolve(rt.sendMessage(m)).catch(() => {}); } catch {}
+  });
 }
 
 // Runs in the page, next to the console hook. Outside an agent's action every
@@ -2375,8 +2451,24 @@ function dialogHook(arm) {
     if (st.log.length > 20) st.log.shift();
     return { accept, text };
   };
+  // The browser's own dialog, which only a person can answer. dialogRelay
+  // passes these events on to the background while the page waits.
+  const [dispatch, CE, stringify] = [EventTarget.prototype.dispatchEvent, window.CustomEvent, JSON.stringify];
+  const tell = (d) => {
+    try { dispatch.call(window, new CE("tether:dialog", { detail: stringify(d) })); } catch {}
+  };
+  const ask = (name, args) => {
+    tell({ open: true, type: name, message: String(args[0] ?? "").slice(0, 500), defaultPrompt: name === "prompt" && args[1] != null ? String(args[1]) : undefined });
+    let v = name === "confirm" ? false : null;
+    try {
+      v = real[name].apply(window, args);
+      return v;
+    } finally {
+      tell({ open: false, type: name, answer: name === "alert" ? true : name === "confirm" ? !!v : v != null });
+    }
+  };
   const wrap = (name, fn) => {
-    const f = { [name](...args) { return on() ? fn(...args) : real[name].apply(window, args); } }[name];
+    const f = { [name](...args) { return on() ? fn(...args) : ask(name, args); } }[name];
     Object.defineProperty(f, "toString", { value: () => `function ${name}() { [native code] }` });
     return f;
   };
@@ -2914,32 +3006,53 @@ async function cdpKey(tabId, combo) {
   await cdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", key, code: def.code, windowsVirtualKeyCode: def.keyCode, modifiers });
 }
 
+// click_at turns a point in the image into one on the page with the viewport
+// size read next to the capture, so the two must be of the same moment. The
+// window can change size just then: the browser's "started debugging" bar,
+// which arrives a little after Real input attaches, takes about 55 px off the
+// height, and a capture from before it read with the viewport from after
+// puts every click_at that far off near the bottom. So a capture whose shape
+// doesn't match the viewport around it is taken again.
 async function screenshot(tabId, maxSide) {
   await toContent(tabId, { cmd: "pill", hidden: true }).catch(() => {});
   try {
-    if (state.cdp.has(tabId)) {
-      try {
-        const r = await cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 80 });
-        return await sized(tabId, r.data, maxSide);
-      } catch {}
+    let shot = null;
+    for (let i = 0; i < 4; i++) {
+      if (shot) await sleep(shot.cdp ? 200 : 550); // captureVisibleTab allows two calls a second
+      const before = await toContent(tabId, { cmd: "viewport" }).catch(() => null);
+      shot = await captureOnce(tabId);
+      shot.bmp = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + shot.data)).blob()).catch(() => null);
+      shot.viewport = await toContent(tabId, { cmd: "viewport" }).catch(() => null);
+      const v = shot.viewport;
+      if (!shot.bmp || !v?.w || !before) break;
+      if (before.w === v.w && before.h === v.h && Math.abs((shot.bmp.height * v.w) / shot.bmp.width - v.h) <= 2) break;
     }
-    const t = await api.tabs.update(tabId, { active: true });
-    await api.windows.update(t.windowId, { focused: true }).catch(() => {});
-    await sleep(250);
-    const url = await api.tabs.captureVisibleTab(t.windowId, { format: "jpeg", quality: 80 });
-    return await sized(tabId, url.split(",")[1], maxSide);
+    return await sized(shot, maxSide);
   } finally {
     toContent(tabId, { cmd: "pill", hidden: false }).catch(() => {});
   }
 }
 
+async function captureOnce(tabId) {
+  if (state.cdp.has(tabId)) {
+    try {
+      return { data: (await cdp(tabId, "Page.captureScreenshot", { format: "jpeg", quality: 80 })).data, cdp: true };
+    } catch {}
+  }
+  const t = await api.tabs.update(tabId, { active: true });
+  await api.windows.update(t.windowId, { focused: true }).catch(() => {});
+  await sleep(250);
+  const url = await api.tabs.captureVisibleTab(t.windowId, { format: "jpeg", quality: 80 });
+  return { data: url.split(",")[1] };
+}
+
 // Adds the image's size and the page's viewport size, which is what turns a
 // point in the image into a point on the page for click_at. With maxSide the
 // image is scaled down first, so the agent sees it at the size it was sent.
-async function sized(tabId, data, maxSide) {
+async function sized({ data, bmp, viewport }, maxSide) {
   const out = { data, mimeType: "image/jpeg" };
   try {
-    const bmp = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + data)).blob());
+    if (!bmp) throw new Error("no image");
     out.width = bmp.width;
     out.height = bmp.height;
     const scale = maxSide > 0 ? Math.min(1, maxSide / Math.max(bmp.width, bmp.height)) : 1;
@@ -2953,7 +3066,7 @@ async function sized(tabId, data, maxSide) {
       out.width = c.width;
       out.height = c.height;
     }
-    out.viewport = await toContent(tabId, { cmd: "viewport" });
+    if (viewport) out.viewport = viewport;
   } catch {}
   return out;
 }
@@ -2964,15 +3077,16 @@ async function sized(tabId, data, maxSide) {
 // reset, or until the debugger lets go of the tab (end of the session).
 
 // Checked against what the real devices send in November 2026 (Safari 27.2,
-// Chrome 158 on Android 17).
+// Chrome on Android 17). The Pixel's Chrome version is the browser's own.
 const DEVICES = {
   // Safari since 26 keeps the iOS version in its user agent frozen at 18_7;
   // the Version token is the real Safari version.
   "iPhone 15": { width: 393, height: 852, scale: 3, mobile: true, touch: true, ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1", platform: "iPhone", meta: { brands: [], platform: "iOS", platformVersion: "18.7", architecture: "", model: "iPhone", mobile: true } },
   // Chrome on Android sends a reduced user agent (Android 10, model K) and
   // navigator.platform "Linux armv81"; the real Android version and model are
-  // only in the client hints. The brands are what Chrome 158 sends.
-  "Pixel 8": { width: 412, height: 915, scale: 2.625, mobile: true, touch: true, ua: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36", platform: "Linux armv81", meta: { brands: [{ brand: "Chromium", version: "158" }, { brand: "Not.A/Brand", version: "24" }, { brand: "Google Chrome", version: "158" }], platform: "Android", platformVersion: "17.0.0", architecture: "", model: "Pixel 8", mobile: true } },
+  // only in the client hints. The Chrome version and brands are filled in by
+  // phoneChrome when emulate runs.
+  "Pixel 8": { width: 412, height: 915, scale: 2.625, mobile: true, touch: true, chrome: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36", platform: "Linux armv81", meta: { platform: "Android", platformVersion: "17.0.0", architecture: "", model: "Pixel 8", mobile: true } },
   // Safari on an iPad asks for desktop sites by default: the Mac user agent and
   // platform, told apart from a Mac only by touch. It still honours the page's
   // viewport tag, which is what mobile: true does here. Safari has no client
@@ -2987,6 +3101,30 @@ const NETWORKS = {
   "4g": { offline: false, latency: 170, downloadThroughput: 1125000, uploadThroughput: 1125000, label: "4G" },
 };
 const emulating = new Map(); // tabId -> { device, network, dark, location }
+
+// An emulated Android phone runs Chrome, of the same version as the browser
+// Tether runs in, so it never goes stale. Edge, Brave or Opera still claim
+// Chrome here, as almost every Android phone does. The brand list is the
+// one Chrome of that version sends: Chromium's made-up "Not A Brand" entry
+// (the browser's own when it has one) and an order picked from the version.
+async function phoneChrome(dev) {
+  const uad = navigator.userAgentData;
+  const own = uad?.brands || [];
+  let full = [];
+  try { full = (await uad.getHighEntropyValues(["fullVersionList"])).fullVersionList || []; } catch {}
+  const major = Number(own.find((b) => b.brand === "Chromium")?.version) || Number(navigator.userAgent.match(/Chrome\/(\d+)/)?.[1]) || 0;
+  const fullVersion = full.find((b) => b.brand === "Chromium")?.version || `${major}.0.0.0`;
+  const chars = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+  const grease = own.find((b) => /^Not.A.Brand$/.test(b.brand)) || { brand: `Not${chars[major % 11]}A${chars[(major + 1) % 11]}Brand`, version: ["8", "99", "24"][major % 3] };
+  const greaseFull = full.find((b) => b.brand === grease.brand)?.version || `${grease.version}.0.0.0`;
+  const order = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]][major % 6];
+  const list = (g, c) => {
+    const out = [];
+    [out[order[0]], out[order[1]], out[order[2]]] = [{ brand: grease.brand, version: g }, { brand: "Chromium", version: c }, { brand: "Google Chrome", version: c }];
+    return out;
+  };
+  return { ...dev, ua: dev.chrome.replace("{major}", major), meta: { ...dev.meta, brands: list(grease.version, String(major)), fullVersionList: list(greaseFull, fullVersion), fullVersion } };
+}
 
 async function emulate(tabId, p) {
   if (!state.cdp.has(tabId)) throw new Error(HAS_CDP ? "Emulating a device or network needs Real input on in Tether's settings, which lets Tether use the browser's debugger on shared tabs." : "Emulating a device or network works in Chrome and Edge only.");
@@ -3003,7 +3141,8 @@ async function emulate(tabId, p) {
     broadcast();
     return { note: `Back to normal: the tab's own size, network and settings.${cur.ua ? " Reload so the site sees the real browser again." : ""}` };
   }
-  const dev = p.device ? DEVICES[p.device] : null;
+  let dev = p.device ? DEVICES[p.device] : null;
+  if (dev?.chrome) dev = await phoneChrome(dev);
   if (p.device && !dev) throw new Error(`Unknown device “${p.device}”. Use one of: ${Object.keys(DEVICES).join(", ")}, or give width and height.`);
   if (dev || p.width || p.height || p.scale != null || p.mobile != null) {
     const m = { width: p.width ?? dev?.width ?? cur.width ?? 390, height: p.height ?? dev?.height ?? cur.height ?? 844, deviceScaleFactor: p.scale ?? dev?.scale ?? cur.scale ?? 2, mobile: p.mobile ?? dev?.mobile ?? cur.mobile ?? true };
@@ -3498,6 +3637,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await setUploadsAllowed(msg.host, !!msg.value);
         broadcast();
         return { ok: true };
+      case "pageDialog": {
+        // Only from a page's own content script (dialogRelay), for its tab.
+        if (sender.tab?.id == null || sender.frameId !== 0 || String(sender.url || "").startsWith(api.runtime.getURL(""))) return { ok: false };
+        pageDialogSeen(sender.tab.id, msg);
+        return { ok: true };
+      }
       case "setSiteDialogs":
         await setSiteDialogs(msg.host, msg.value);
         broadcast();

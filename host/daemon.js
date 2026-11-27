@@ -112,7 +112,10 @@ export async function serve({ quiet = false } = {}) {
         registerTools(mcp, hub, () => entry.name, { mode, groups });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
-          enableJsonResponse: true,
+          // A shim that asks for it gets each reply as a stream, so progress
+          // notifications sent during a long call reach the agent before
+          // its result. Shims before 0.7.0 read plain JSON only.
+          enableJsonResponse: req.headers["x-tether-stream"] !== "1",
           onsessioninitialized: (id) => {
             sessions.set(id, entry);
             entry.id = id;

@@ -176,7 +176,7 @@ try {
   const img = (cx, cy) => ({ x: (geo.left + cx) * k, y: (geo.top + cy) * k });
   t = await call("click_at", { tab: handle, ...img(120, 80) });
   let m = (await logText()).match(/click (\d+),(\d+) trusted (\w+)/);
-  ok(m && Math.abs(m[1] - 120) <= 2 && Math.abs(m[2] - 80) <= 2 && /Clicked canvas at \(/.test(t.text), `click_at lands on the point the image shows (${m?.[1]},${m?.[2]} for 120,80)`);
+  ok(m && Math.abs(m[1] - 120) <= 2 && Math.abs(m[2] - 80) <= 2 && /Clicked canvas at \(/.test(t.text), `click_at lands on the point the image shows (${m?.[1]},${m?.[2]} for 120,80; canvas at ${geo.left},${geo.top} of ${geo.vw}x${geo.vh}, now ${await tab.evaluate(() => { const r = document.getElementById("board").getBoundingClientRect(); return `${r.left},${r.top} of ${innerWidth}x${innerHeight}`; })})`);
   if (TRUSTED) ok(m?.[3] === "true", "with the debugger it is real input");
   t = await call("click_at", { tab: handle, ...img(40, 40), double: true });
   ok(/double 4\d,4\d|double 3\d,3\d/.test(await logText()), "double clicks at a point");
@@ -207,6 +207,30 @@ try {
   t = await call("click_at", { tab: handle, ...img(10, 10) });
   ok(t.r.isError && /read only/.test(t.text), "a read-only tab refuses click_at");
   await sw.evaluate((id) => setMode(id, "full"), tabId);
+  if (TRUSTED) {
+    // Real input attaches the debugger, and the browser's "started debugging"
+    // bar arrives a moment later and makes the page about 55 px shorter. On a
+    // busy machine that can land between the capture and the reading of the
+    // page's size, which put every click_at ~19 px off. Here the page is made
+    // 55 px shorter right after the first capture, the same way.
+    await sw.evaluate(() => {
+      const real = captureOnce;
+      globalThis.captureOnce = async (tabId) => {
+        const shot = await real(tabId);
+        globalThis.captureOnce = real;
+        const [w, h] = (await chrome.scripting.executeScript({ target: { tabId }, func: () => [innerWidth, innerHeight] }))[0].result;
+        await cdp(tabId, "Emulation.setDeviceMetricsOverride", { width: w, height: h - 55, deviceScaleFactor: 0, mobile: false });
+        return shot;
+      };
+    });
+    t = await call("screenshot", { tab: handle, max_side: 500 });
+    const g2 = await tab.evaluate(() => { const r = document.getElementById("board").getBoundingClientRect(); return { left: r.left, top: r.top, vw: innerWidth, vh: innerHeight }; });
+    const k2 = Number(t.text.match(/(\d+)x\d+ px/)?.[1]) / g2.vw;
+    await call("click_at", { tab: handle, x: (g2.left + 120) * k2, y: (g2.top + 80) * k2 });
+    await sw.evaluate((id) => cdp(id, "Emulation.clearDeviceMetricsOverride"), tabId);
+    m = (await logText()).match(/click (\d+),(\d+)/);
+    ok(m && Math.abs(m[1] - 120) <= 2 && Math.abs(m[2] - 80) <= 2, `a page that changes size during the screenshot doesn't put click_at off (${m?.[1]},${m?.[2]} for 120,80; ${t.text.match(/\d+x\d+ px/)?.[0]}, page ${g2.vw}x${g2.vh})`);
+  }
 
   // ---- flows
   const steps = [

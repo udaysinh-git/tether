@@ -83,6 +83,8 @@ const handler = (req, res) => {
   res.setHeader("content-type", "text/html; charset=utf-8");
   // A strict policy: run_js and Tether's own UI must still work on such a page.
   if (req.url.startsWith("/strict")) res.setHeader("content-security-policy", "default-src 'self'; script-src 'unsafe-inline' 'self'");
+  // A script that holds the page's parsing for 20 s: the page stays loading.
+  if (req.url === "/fx-slow.js") { res.setHeader("content-type", "text/javascript"); res.write("// slow\n"); return void setTimeout(() => res.end(), 20000); }
   if (req.url.startsWith("/fx-")) return void setTimeout(() => res.end(fxPages[req.url] || "<title>Other</title>"), req.url === "/fx-later" ? 1200 : 0);
   res.end(req.url.startsWith("/widget") ? widget : page());
 };
@@ -98,6 +100,7 @@ const fxPages = {
   // Save posts the form; the next page says so with an alert while it loads.
   "/fx-save": `<!doctype html><title>Edit</title><form method="post" action="/fx-saved"><input name="n" aria-label="Title" value="x"><button>Save</button></form>`,
   "/fx-saved": `<!doctype html><title>Saved</title><script>alert('Saved the form')</script><h1>Done</h1>`,
+  "/fx-slow": `<!doctype html><title>Slow</title><h1>Still loading</h1><script src="/fx-slow.js"></script><p>Loaded</p>`,
 };
 const srv = http.createServer(handler).listen(0);
 const frameSrv = http.createServer(handler).listen(0);
@@ -149,8 +152,9 @@ const opts = new firefox.Options().addArguments("-headless").windowSize({ width:
 if (process.env.TETHER_FIREFOX) opts.setBinary(process.env.TETHER_FIREFOX);
 // A fixed address for the extension's pages, so the test can open them.
 opts.setPreference("extensions.webextensions.uuids", JSON.stringify({ "tether@udaysinh.me": UUID }));
-// Optional permissions (user scripts, tab groups) are granted on the click
-// that asks, without the doorhanger a test can't reach.
+// User scripts are granted on the click that asks, without the doorhanger:
+// pressing its Allow from the chrome context doesn't grant it headless. Tab
+// groups have no doorhanger at all; that section turns prompts back on.
 opts.setPreference("extensions.webextOptionalPermissionPrompts", false);
 opts.setPreference("browser.download.folderList", 2);
 opts.setPreference("browser.download.dir", downloads);
@@ -388,8 +392,44 @@ try {
     t = await call("click", { tab: handle, ref: ref("Prompt", s), dialog: "accept", dialog_text: "Uday" });
     ok((await onPage("return window.p;")) === "Uday", "a prompt gets the agent's text");
     ok(await onPage("return window.confirm.toString().includes('native code');"), "the hook looks native to the page");
+
+    // A box the page opens with no action running is Firefox's own, which
+    // only the user can close: the agent is told at once instead of hanging.
+    // (After the 1.5 s in which a box still counts as the last action's.)
+    await wait(1700);
+    await onPage("setTimeout(() => { window.late = confirm('Ship it now?'); }, 100);");
+    await wait(600);
+    let t0 = Date.now();
+    t = await call("click", { tab: handle, ref: ref("Alert", s) });
+    const took = Date.now() - t0;
+    ok(t.r.isError && /confirm box: “Ship it now\?”/.test(t.text) && /only the user can answer it/.test(t.text) && /wait_for_user/.test(t.text) && took < 3000, `an action while the page shows its own box fails at once and says why (${took} ms)`);
+    t = await call("snapshot", { tab: handle });
+    ok(t.r.isError && /Ship it now/.test(t.text), "so does a read");
+    t = await call("answer_dialog", { tab: handle, accept: true });
+    ok(t.r.isError && /only the user can answer it/.test(t.text), "answer_dialog says only the user can answer it");
+    t = await call("screenshot", { tab: handle, max_side: 400 });
+    ok(!t.r.isError && t.r.content[0].type === "image", "a screenshot still works while it is open");
+    const closing = call("wait_for_user", { tab: handle, timeout_seconds: 20 });
+    await wait(800);
+    await driver.switchTo().window(pageHandle);
+    await driver.switchTo().alert().accept();
+    t = await closing;
+    ok(/“Ship it now\?” is closed: the user answered OK/.test(t.text) && (await onPage("return window.late;")) === true, "wait_for_user returns when the user closes it, with their answer");
+    t = await call("click", { tab: handle, ref: ref("Alert", s) });
+    ok(!t.r.isError && /Tether pressed OK/.test(t.text), "after it is closed, actions work again");
     t = await call("run_js", { tab: handle, code: "alert('From code'); 7" });
     ok(/^7$/m.test(t.text) && /alert: “From code”\. Tether pressed OK/.test(t.text), "run_js: an alert the code opens gets OK and is reported");
+
+    // A page still loading (a script holds it for 20 s): the hook is armed at
+    // once instead of when the page is idle, and the confirm is answered.
+    await onPage("location.href = '/fx-slow';");
+    await wait(1200);
+    t0 = Date.now();
+    t = await call("run_js", { tab: handle, code: "window.c2 = confirm('Still loading?'); document.readyState" });
+    const slowMs = Date.now() - t0;
+    ok(/"loading"/.test(t.text) && /“Still loading\?”.*answered Cancel/.test(t.text) && slowMs < 5000, `on a page that is still loading, a confirm the action opens is answered at once (${slowMs} ms)`);
+    await call("navigate", { tab: handle, url: site + "/fx-dialogs" });
+    s = (await call("snapshot", { tab: handle })).text;
     await call("type", { tab: handle, ref: ref("Draft", s), text: "unsaved" });
     t = await call("navigate", { tab: handle, url: site + "/fx-later" });
     ok(t.r.isError && /unsaved changes/.test(t.text) && /leave: true/.test(t.text), "Firefox: leaving unsaved work stops first and says how to leave");
@@ -470,9 +510,13 @@ try {
   ok(!(await call("list_tabs")).text.includes(mine) && !(await driver.getAllWindowHandles()).includes(prompt), "and the agent's window is gone");
 
   // ---- tab groups: the settings link "Name groups after the agent"
-  // The click a user makes, through permissions.request (granted with no
-  // doorhanger by the pref above) to the background naming the groups.
+  // The click a user makes, through permissions.request to the background
+  // naming the groups. Firefox asks nothing for tabGroups (it carries no
+  // warning), so this runs with Firefox's own permission prompts on.
   {
+    const chrome = async (code, ...args) => { await driver.setContext("chrome"); try { return await driver.executeScript(code, ...args); } finally { await driver.setContext("content"); } };
+    const PROMPTS = "extensions.webextOptionalPermissionPrompts";
+    const doorhanger = () => chrome(`for (const w of Services.wm.getEnumerator("navigator:browser")) { const el = w.document.getElementById("addon-webext-permissions-notification"); if (el && !el.hidden) return el.textContent.replace(/\\s+/g, " ").trim(); } return "";`);
     const bg = "const bg = b.extension.getBackgroundPage();";
     const groupOf = (u) => inExt("return (await b.tabs.query({})).find((x) => x.url === args[0])?.groupId ?? -1;", u);
     const groupInfo = (g) => inExt(`${bg} const x = await bg.browser.tabGroups.get(args[0]); return x.title + ' ' + x.color;`, g);
@@ -486,9 +530,14 @@ try {
     await driver.switchTo().window(ctl);
     await driver.navigate().refresh();
     await wait(500);
+    await chrome(`Services.prefs.clearUserPref("${PROMPTS}");`);
+    const promptsOn = await chrome(`return Services.prefs.getBoolPref("${PROMPTS}");`);
     await driver.findElement(By.id("nameGroups")).click();
-    await wait(1500);
-    ok(await inExt("return b.permissions.contains({ permissions: ['tabGroups'] });"), "clicking Name groups after the agent in settings grants tabGroups");
+    let hanger = "";
+    for (let i = 0; i < 10 && !hanger; i++) { await wait(150); hanger = await doorhanger(); }
+    await chrome(`Services.prefs.setBoolPref("${PROMPTS}", false);`);
+    await driver.switchTo().window(ctl);
+    ok(promptsOn && !hanger && (await inExt("return b.permissions.contains({ permissions: ['tabGroups'] });")), `clicking Name groups after the agent in settings grants tabGroups, with Firefox's prompts on and no doorhanger (${hanger || "none shown"})`);
     const named = await groupInfo(early);
     ok(named === want, `the agent's group that existed before is named after it, in its colour (${named})`);
     ok(/named after it/.test(await driver.findElement(By.id("groupsNote")).getText()), "the settings say groups are named");

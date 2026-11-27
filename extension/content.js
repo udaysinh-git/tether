@@ -47,7 +47,19 @@
 
   const INTERACTIVE_ROLES = new Set(["button", "link", "checkbox", "radio", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "switch", "combobox", "textbox", "searchbox", "slider", "spinbutton", "treeitem", "listbox"]);
   const LANDMARKS = { NAV: "nav", MAIN: "main", HEADER: "header", FOOTER: "footer", ASIDE: "aside", FORM: "form", DIALOG: "dialog", TABLE: "table" };
-  const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "HEAD", "META", "LINK"]);
+  // HTML elements whose content is never page text. An inline <svg> has a
+  // lower-case tagName, so it never matched an "SVG" here: the outline
+  // handles it on its own (svgOutline), and the table code reads it as an icon.
+  const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "META", "LINK"]);
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const isSvg = (el) => el.namespaceURI === SVG_NS;
+  // The name an svg (or a shape in one) gives itself: aria-label,
+  // aria-labelledby, or its own <title>.
+  const svgName = (el) => {
+    const by = el.getAttribute("aria-labelledby");
+    const t = (by && by.split(/\s+/).map((id) => el.ownerDocument.getElementById(id)?.textContent || "").join(" ")) || el.getAttribute("aria-label") || [...el.children].find((k) => k.tagName.toLowerCase() === "title")?.textContent;
+    return clip(t || "");
+  };
 
   const clip = (s, n = 120) => {
     s = String(s ?? "").replace(/\s+/g, " ").trim();
@@ -60,6 +72,7 @@
     if (r) return r.split(" ")[0];
     const t = el.tagName;
     if (t === "A") return el.hasAttribute("href") ? "link" : null;
+    if (isSvg(el)) return t === "a" && (el.hasAttribute("href") || el.hasAttribute("xlink:href")) ? "link" : null;
     if (t === "BUTTON" || t === "SUMMARY") return "button";
     if (t === "SELECT") return el.multiple ? "listbox" : "combobox";
     if (t === "TEXTAREA") return "textbox";
@@ -95,10 +108,14 @@
     if (el.tagName === "INPUT" && ["button", "submit", "reset"].includes(el.type)) return clip(el.value);
     const ph = el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("alt");
     if (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) return clip(ph || el.name || el.id || "");
+    // A shape or link inside an svg has no innerText.
+    if (isSvg(el)) return svgName(el) || clip(el.textContent) || clip(ph || "");
     const txt = el.innerText;
     if (txt && txt.trim()) return clip(txt);
     const img = el.querySelector?.("img[alt], svg[aria-label], [title]");
-    return clip(ph || img?.getAttribute("alt") || img?.getAttribute("aria-label") || img?.getAttribute("title") || "");
+    // An icon button: the svg's own <title> or aria-labelledby.
+    const svg = !img && el.querySelector?.("svg");
+    return clip(ph || img?.getAttribute("alt") || img?.getAttribute("aria-label") || img?.getAttribute("title") || (svg && svgName(svg)) || "");
   }
 
   function visible(el, style) {
@@ -113,7 +130,7 @@
     let line = `${r === "file" ? "file input" : r} ${q(nameOf(el))} [${ref}]`;
     const t = el.tagName;
     if (r === "link") {
-      const href = el.getAttribute("href") || "";
+      const href = el.getAttribute("href") || el.getAttribute("xlink:href") || "";
       if (href && !href.startsWith("javascript:")) line += ` -> ${clip(href, 100)}`;
     }
     if (t === "INPUT" || t === "TEXTAREA") {
@@ -187,6 +204,7 @@
       const el = node;
       if (SKIP.has(el.tagName) || el === pillHost) return;
       if (el.getAttribute("aria-hidden") === "true") return;
+      if (isSvg(el)) { svgOutline(el, true); buf += " "; return; }
 
       const style = getComputedStyle(el);
       const r = role(el);
@@ -278,6 +296,32 @@
       for (const c of kids(el)) walk(c);
       if (!inline) flush();
       else buf += " ";
+    }
+
+    // An inline svg: its shapes and the text of a chart are not page text.
+    // It shows as an img line when it names itself (aria-label, a <title>),
+    // and anything in it that can be clicked (a link, a shape with a click
+    // handler or a button role) gets its own line and ref.
+    function svgOutline(el, top) {
+      if (el.getAttribute("aria-hidden") === "true") return;
+      const tag = el.tagName.toLowerCase();
+      if (["title", "desc", "style", "script", "defs", "symbol", "clippath", "mask", "lineargradient", "radialgradient", "pattern", "filter", "marker", "metadata"].includes(tag)) return;
+      // HTML drawn inside the svg is read as HTML.
+      if (tag === "foreignobject") { for (const c of el.childNodes) walk(c); return; }
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return;
+      const r = role(el);
+      const interactive = (r && INTERACTIVE_ROLES.has(r)) || el.hasAttribute("onclick") || (!r && style.cursor === "pointer" && el.parentElement && getComputedStyle(el.parentElement).cursor !== "pointer" && el.tabIndex >= 0);
+      if (interactive) {
+        if (!visible(el, style)) return;
+        flush();
+        emit(describe(el, r || "clickable"));
+        if (!el.querySelector("a, [onclick], [role], [tabindex], foreignObject")) return;
+      } else if (top && !/^(presentation|none)$/.test(el.getAttribute("role") || "")) {
+        const n = svgName(el);
+        if (n && visible(el, style)) { flush(); emit(`img ${q(n)}`); }
+      }
+      for (const c of el.children) svgOutline(c, false);
     }
 
     walk(root || document.body || document.documentElement);
@@ -539,8 +583,10 @@
     mouse(el, "pointerdown", { buttons: 1 }); mouse(el, "mousedown", { buttons: 1 });
     el.focus?.({ preventScroll: true });
     mouse(el, "pointerup"); mouse(el, "mouseup");
-    el.click();
-    if (double) { el.click(); mouse(el, "dblclick", { detail: 2 }); }
+    // Elements inside an svg have no click().
+    const press = () => (typeof el.click === "function" ? el.click() : mouse(el, "click", { detail: 1 }));
+    press();
+    if (double) { press(); mouse(el, "dblclick", { detail: 2 }); }
     const note = `Clicked ${label(el)}`;
     setActivity(note);
     return { note };
@@ -915,13 +961,31 @@
     return { t, href };
   }
 
+  // A list or table findTables would report, at or inside s and after the
+  // element `after` (when given), so a heading before it names that instead.
+  const NAV_SEL = "nav, [role=navigation], header, footer";
+  function holdsData(s, after) {
+    const later = (x) => !after || !!(after.compareDocumentPosition(x) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const tables = [...(s.matches(TABLE_SEL) ? [s] : []), ...s.querySelectorAll(TABLE_SEL)];
+    if (tables.some((t) => later(t) && !layoutTable(t) && t.getClientRects().length)) return true;
+    const lists = [...(s.matches(LIST_SEL) ? [s] : []), ...s.querySelectorAll(LIST_SEL)];
+    return lists.some((x) => later(x) && !tableOf(x) && (isDl(x) || (repeatGroup(x) && repeating(x))) && !(x.closest(NAV_SEL) && !x.closest("main")));
+  }
+
+  // The heading just before el, when nothing else it could belong to (another
+  // table or list, or another heading) sits between them.
   function nearHeading(el) {
+    const isHead = (x) => /^H[1-6]$/.test(x.tagName) || x.getAttribute("role") === "heading";
     let cur = el;
     for (let up = 0; cur && up < 4; up++, cur = cur.parentElement) {
-      for (let s = cur.previousElementSibling, n = 0; s && n < 4; s = s.previousElementSibling, n++) {
-        const h = /^H[1-6]$/.test(s.tagName) || s.getAttribute("role") === "heading" ? s : s.querySelector?.("h1,h2,h3,h4,h5,h6");
-        if (h && squash(h.innerText)) return clip(h.innerText, 60);
+      let n = 0, s = cur.previousElementSibling;
+      for (; s && n < 4; s = s.previousElementSibling, n++) {
+        const h = isHead(s) ? s : [...s.querySelectorAll("h1,h2,h3,h4,h5,h6,[role=heading]")].at(-1);
+        if (h) return holdsData(s, h) || !squash(h.innerText) ? "" : clip(h.innerText, 60);
+        if (holdsData(s)) return "";
       }
+      // More siblings than were looked at: what they hold is unknown.
+      if (s) return "";
     }
     return "";
   }
@@ -1038,7 +1102,14 @@
   // (react-virtualized's Table gives its scroll content role="row").
   const ariaRows = (el) => [...el.querySelectorAll('[role="row"]')].filter((r) => r.closest(TABLE_SEL) === el && !r.querySelector('[role="row"]'));
   // The cells of one row element.
-  const cellsIn = (r) => (r.tagName === "TR" ? [...r.cells] : [...r.querySelectorAll('[role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"]')].filter((c) => c.closest('[role="row"]') === r));
+  // A row with text and no cells (a grid's full-width row: a group or
+  // detail row, a section title) is its own one cell, in the first column.
+  const cellsIn = (r) => {
+    if (r.tagName === "TR") return [...r.cells];
+    const cs = [...r.querySelectorAll('[role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"]')].filter((c) => c.closest('[role="row"]') === r);
+    return cs.length || !squash(r.innerText) ? cs : [r];
+  };
+  const fullRow = (cs) => cs.length === 1 && cs[0].getAttribute("role") === "row";
 
   // A grid that says it has more columns (aria-colcount) than it drew has
   // left out the ones off screen: d.of says how many there are.
@@ -1064,7 +1135,7 @@
   function sideScroller(rowsEls) {
     const body = rowsEls.filter((r) => !headRow(cellsIn(r)));
     if (!body.length || body.some((r) => !Number.isFinite(Number(rowNumOf(r) ?? NaN)))) return null;
-    const cells = body.flatMap(cellsIn);
+    const cells = body.flatMap(cellsIn).filter((c) => c.getAttribute("role") !== "row");
     if (!cells.length || cells.some((c) => !colNum(c))) return null;
     const count = new Map(), checked = new Map();
     for (const c of cells.slice(0, 200)) {
@@ -1212,6 +1283,11 @@
     return repeatGroup(el) || [];
   }
 
+  // Whether el is one of the repeating items of its parent, and so a row of
+  // that list even when its own children repeat. A real list element (ul,
+  // ol, dl, role=list) among others like it stays a list.
+  const isItem = (el) => !!el.parentElement && !el.matches("ul, ol, dl, [role=list], [role=feed], " + TABLE_SEL) && !!repeating(el.parentElement)?.includes(el);
+
   // Everything on the page that reads as a table, biggest first.
   function findTables() {
     const found = [];
@@ -1234,10 +1310,11 @@
       const d = listData(el, items);
       if (d.columns.length && d.rows.length >= (dl ? 2 : 3)) found.push({ el, kind: "list", data: d });
     }
-    // A list inside another found list's item is part of it.
+    // A list inside another found list's item is part of it, and so is one
+    // that is itself an item of that list (a card whose tags repeat).
     const lists = found.filter((f) => f.kind === "list");
     return found
-      .filter((f) => f.kind !== "list" || !lists.some((g) => g !== f && g.el.contains(f.el) && g.data.rows.length >= f.data.rows.length))
+      .filter((f) => f.kind !== "list" || !lists.some((g) => g !== f && g.el.contains(f.el) && (g.data.rows.length >= f.data.rows.length || (g.el === f.el.parentElement && isItem(f.el)))))
       .sort((a, b) => b.data.rows.length - a.data.rows.length);
   }
 
@@ -1251,8 +1328,16 @@
 
   // How long scroll_to_end may scroll, well inside the host's 240 s wait.
   const SCROLL_BUDGET = 120000;
+  // Scrolls running in this frame, by the ref they were asked for, so the
+  // host can ask how far one got (progress) or end it (stop) while it runs.
+  const scrolls = new Map();
 
-  async function tables({ ref, maxRows = 5000, scrollToEnd, budgetMs }) {
+  async function tables({ ref, maxRows = 5000, scrollToEnd, budgetMs, progress, stop }) {
+    if (progress || stop) {
+      const job = scrolls.get(String(ref));
+      if (job && stop) job.stop = true;
+      return job ? { rows: job.count(), seconds: Math.round((Date.now() - job.t0) / 1000) } : { rows: null };
+    }
     if (!ref) {
       const found = findTables().slice(0, 15);
       return { found: found.map((f) => ({ ref: refFor(f.el), kind: f.kind, name: tableName(f.el), rows: f.data.rows.length, columns: f.data.columns.slice(0, 12), ...(f.data.of && { columnsOf: f.data.of, columnsShown: f.data.shown, ...(sideScroller(rowEls(f.el, f.kind)) && { sideways: true }) }) })) };
@@ -1260,6 +1345,9 @@
     let el = byRef(ref);
     const asTable = tableOf(el);
     if (asTable) el = asTable;
+    // A ref on one of a list's items whose own children repeat (a card
+    // holding three tags) means the list, not the item.
+    else if (isItem(el)) el = el.parentElement;
     else if (!isDl(el) && !repeating(el)) {
       // A ref on one item, or on a wrapper around the list.
       let up = el.parentElement && repeating(el.parentElement) ? el.parentElement : null;
@@ -1302,73 +1390,114 @@
     const probe = () => { const rs = rowEls(el, kind); return `${rs.length}\u0002${rs[0]?.textContent}\u0002${rs[rs.length - 1]?.textContent}`; };
     const budget = Math.min(Number(budgetMs) || SCROLL_BUDGET, SCROLL_BUDGET);
     const t0 = Date.now();
+    const job = { t0, stop: false, count: () => 0 };
+    scrolls.set(String(ref), job);
     // Start at the top of the list. A grid holding its own scroller (the list
     // element contains the box) starts at the top of that box.
     const top = !page && el.contains(box) ? 0 : el.getBoundingClientRect().top + box.scrollTop - boxTop();
     if (box.scrollTop > top) { go(Math.max(0, top)); await new Promise((r) => setTimeout(r, 300)); }
     // Which row each read row is, so a row read again in the next step is
-    // dropped while two rows that only read the same are both kept. In order:
+    // dropped while two rows that only read the same are both kept:
     // 1. a row number the page sets (aria-rowindex, AG Grid's row-index,
     //    data-rowindex, aria-posinset, data-index), when every row of the
     //    first read has one and no two share it;
-    // 2. the element read in the step before, still attached and showing
-    //    the same text, that moved with the rows around it: by nothing, or
-    //    by the same amount as the other rows still there while the
-    //    content's height changed (something above them grew or shrank).
-    //    A list that appends keeps its elements; a virtualised list that
-    //    reuses an element for another row moves it on its own, or moves
-    //    all of them while the height stays the same;
-    // 3. where the row sits in the scrolled content, with its text (a
+    // 2. otherwise where the row sits in the list, with its text (a
     //    virtualised list draws a row again at the same place). Places are
-    //    counted from where the rows were at the start, so content above
-    //    that grew or shrank doesn't put two rows in one place.
+    //    measured from the list's own top, or from the top of the scroll
+    //    content when the list holds its scroller, so content above the list
+    //    that grows or shrinks moves nothing. Between two reads the rows can
+    //    still all move by some amount: content inside the list above them
+    //    changed. That amount is the first of these under which the two reads
+    //    agree where they overlap (the same texts at the same places): how far
+    //    the elements still there showing the same text moved, when the list
+    //    grew by just that much; nothing; the change in the list's height (the
+    //    rows kept their distance from its bottom); and last, how far those
+    //    elements moved anyway. (A pool of reused elements moves them all
+    //    together as it scrolls, with the list's height unchanged.) Places
+    //    then count from where the rows were at the start. An element read in
+    //    the step before, still attached and showing the same text, keeps its
+    //    key when it moved by that amount.
     // Rows with a number come back in number order.
     const known = new Set(), had = new WeakMap();
-    let numAttr, step = 0, lastH = null, shift = 0, gone = new WeakSet();
+    let numAttr, step = 0, shift = 0, gone = new WeakSet(), prev = null, reused = false, lastMut = Date.now();
     const pickNum = (els) => {
       const firsts = els.map((g) => g?.[0]);
       if (firsts.length < 2 || firsts.some((r) => !r)) return null;
       return ROW_NUM_ATTRS.find((a) => { const vs = firsts.map((r) => r.getAttribute(a)); return vs.every((v) => v != null && v !== "") && new Set(vs).size === vs.length; }) || null;
     };
-    // Row elements taken out of the page between two reads.
-    const noteGone = (ms) => { for (const m of ms) for (const n of m.removedNodes) gone.add(n); };
+    // Row elements taken out of the page between two reads, and when the
+    // page last changed.
+    const noteGone = (ms) => { for (const m of ms) { lastMut = Date.now(); for (const n of m.removedNodes) gone.add(n); } };
     const watch = new MutationObserver(noteGone);
     const detached = (r) => { for (let c = r; c && c !== el; c = c.parentElement) if (gone.has(c)) return true; return false; };
+    const inBox = !page && el.contains(box);
+    // The origin places are measured from, and the list's height.
+    const frame = () => {
+      if (inBox) return { y: boxTop() - box.scrollTop, x: boxLeft() - box.scrollLeft, h: box.scrollHeight };
+      const b = el.getBoundingClientRect();
+      return { y: b.top, x: b.left, h: b.height };
+    };
+    const median = (a) => (a.length ? [...a].sort((u, v) => u - v)[a.length >> 1] : 0);
+    // Whether two reads agree where they overlap, the first moved by dy: the
+    // same texts at the same places. Null when they don't overlap.
+    const fits = (a, b, dy) => {
+      if (!a.length || !b.length) return null;
+      let lo = -Infinity, hi = Infinity, a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+      for (const p of a) { a0 = Math.min(a0, p.y + dy); a1 = Math.max(a1, p.y + p.h + dy); }
+      for (const p of b) { b0 = Math.min(b0, p.y); b1 = Math.max(b1, p.y + p.h); }
+      lo = Math.max(a0, b0); hi = Math.min(a1, b1);
+      if (hi - lo < 1) return null;
+      const inside = (ps, d) => ps.filter((p) => p.y + d >= lo - 1 && p.y + p.h + d <= hi + 1).map((p) => [p.y + d, p.x, p.text]).sort((u, v) => u[0] - v[0] || u[1] - v[1]);
+      const u = inside(a, dy), v = inside(b, 0);
+      return u.length > 0 && u.length === v.length && u.every((p, i) => Math.abs(p[0] - v[i][0]) < 2 && Math.abs(p[1] - v[i][1]) < 2 && p[2] === v[i][2]);
+    };
     // Once per read, before keyOf: where each row element is, and how far
-    // the ones read in the step before moved.
-    const placeOf = (r) => { const b = r.getBoundingClientRect(); return { y: b.top + box.scrollTop - boxTop(), x: b.left + box.scrollLeft - boxLeft() }; };
+    // the rows moved since the step before.
     const placeRows = (els, texts) => {
       noteGone(watch.takeRecords());
       step++;
-      const at = new Map(), moves = [], H = box.scrollHeight;
+      const at = new Map();
       // Numbered rows don't need their places.
-      if (numAttr) return { at, common: 0, resized: false };
+      if (numAttr) return { at, dy: 0 };
+      const f = frame(), list = [], moves = [];
       els.forEach((g, i) => {
         const r = g?.[0];
         if (!r || at.has(r)) return;
-        const p = placeOf(r);
+        const b = r.getBoundingClientRect();
+        const p = { text: texts[i], y: b.top - f.y, x: b.left - f.x, h: b.height };
         at.set(r, p);
+        if (b.height) list.push(p);
         const was = had.get(r);
-        if (was?.step === step - 1 && was.text === texts[i] && !detached(r)) moves.push(p.y - was.y);
+        if (was?.step !== step - 1) return;
+        if (was.text === texts[i] && !detached(r)) moves.push(p.y - was.y);
+        else reused = true;
       });
-      moves.sort((a, b) => a - b);
-      const common = moves.length ? moves[moves.length >> 1] : 0;
-      const resized = lastH != null && Math.abs(H - lastH) >= 1;
-      if (resized && Math.abs(common) >= 1) shift += common;
-      lastH = H;
-      return { at, common, resized };
+      if (prev && prev.rows.some((r) => !r.isConnected || detached(r))) reused = true;
+      let dy = 0;
+      if (prev) {
+        const common = median(moves), grew = f.h - prev.h;
+        const tries = [];
+        if (moves.length && Math.abs(common) >= 1 && Math.abs(common - grew) < 1) tries.push(common);
+        tries.push(0);
+        if (Math.abs(grew) >= 1) tries.push(grew);
+        if (moves.length) tries.push(common);
+        const ok = tries.map((t) => fits(prev.list, list, t));
+        dy = tries[ok.indexOf(true)] ?? tries[0];
+        if (Math.abs(dy) < 1) dy = 0;
+      }
+      shift += dy;
+      prev = { list, rows: [...at.keys()], h: f.h };
+      return { at, dy };
     };
     const keyOf = (g, text, ctx) => {
       const r = g?.[0];
       if (!r) return "t" + text;
       const n = numAttr && r.getAttribute(numAttr);
       if (n != null && n !== "") return "n" + n;
-      const p = ctx.at.get(r) || placeOf(r), was = had.get(r);
+      const p = ctx.at.get(r), was = had.get(r);
+      if (!p) return "t" + text;
       let key = null;
-      if (was?.step === step - 1 && was.text === text && !detached(r)) {
-        const dy = p.y - was.y;
-        if (Math.abs(dy) < 1 || (ctx.resized && Math.abs(dy - ctx.common) < 1)) key = was.key;
-      }
+      if (was?.step === step - 1 && was.text === text && !detached(r) && Math.abs(p.y - was.y - ctx.dy) < 1) key = was.key;
       key ||= `p${Math.round(p.y - shift)},${Math.round(p.x)}\u0001${text}`;
       had.set(r, { text, key, y: p.y, step });
       return key;
@@ -1384,7 +1513,20 @@
     const side0 = side?.scrollLeft || 0;
     const wide = side && { of: d0.of, body: new Map(), head: new Map() };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const late = () => Date.now() - t0 > budget;
+    // Out of time, or the host said stop (its caller gave up).
+    const late = () => Date.now() - t0 > budget || job.stop;
+    // Whether the list's own numbers say its last row was read: the grid's
+    // aria-rowcount reached by a row's aria-rowindex, or a row whose
+    // aria-posinset is its aria-setsize.
+    let lastNum = 0, setDone = false;
+    const noteNums = (r) => {
+      if (!r) return;
+      const n = Number(r.getAttribute("aria-rowindex")), size = Number(r.getAttribute("aria-setsize"));
+      if (n > lastNum) lastNum = n;
+      if (size > 0 && Number(r.getAttribute("aria-posinset")) === size) setDone = true;
+    };
+    const complete = () => { const n = Number(el.getAttribute("aria-rowcount")); return setDone || (n > 0 && lastNum >= n); };
+    const atBottom = () => box.scrollTop + box.clientHeight >= box.scrollHeight - 2;
     const blank = { t: "", href: "" };
     // Reads every drawn cell into wide; returns the row numbers drawn.
     const readWide = () => {
@@ -1398,16 +1540,37 @@
         const map = head ? wide.head : wide.body;
         let m = map.get(key);
         if (!m) map.set(key, (m = new Map()));
-        if (!head) nums.push(key);
+        if (!head) { nums.push(key); noteNums(r); }
+        // A full-width row: its text in the first column, the rest blank.
+        if (!head && fullRow(cs)) {
+          const val = cellValue(r);
+          if (!m.has(1) || val.t) m.set(1, val);
+          for (let x = 2; x <= wide.of; x++) if (!m.has(x)) m.set(x, blank);
+          return;
+        }
         for (const c of cs) {
           const x = colNum(c);
           if (!x) continue;
           const val = cellValue(c);
           const span = head ? Math.max(1, Math.min(Number(c.getAttribute("aria-colspan") || c.colSpan) || 1, 50)) : 1;
           for (let k = 0; k < span; k++) if (!m.has(x + k) || val.t || val.href) m.set(x + k, val);
+          if (!head && !val.t && !val.href) blanks.push({ m, x, c, r, key });
         }
       });
       return nums;
+    };
+    // Blank cells read this step: a grid can add a cell a frame before its
+    // text, so they are read again once before the step ends.
+    let blanks = [];
+    const reBlanks = async () => {
+      if (!blanks.length) return;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      for (const { m, x, c, r, key } of blanks) {
+        if (!c.isConnected || Number(rowNumOf(r)) !== key || colNum(c) !== x) continue;
+        const v = cellValue(c);
+        if (v.t || v.href) m.set(x, v);
+      }
+      blanks = [];
     };
     const hasAll = (has) => { for (let x = 1; x <= wide.of; x++) if (!has(x)) return false; return true; };
     const drawnAll = (nums) => nums.every((n) => hasAll((x) => wide.body.get(n).has(x))) && (!wide.head.size || hasAll((x) => [...wide.head.values()].some((m) => m.has(x))));
@@ -1457,13 +1620,14 @@
     // side it is at to the other. Stops once every column is in for the rows
     // drawn. False when time ran out.
     const sweep = async () => {
+      blanks = [];
       let nums = readWide();
       const max = side.scrollWidth - side.clientWidth;
       let dir = side.scrollLeft >= max - 1 ? -1 : 1;
       // Started at one side: one way across is enough. In between: may turn once.
       let turns = side.scrollLeft <= 1 || side.scrollLeft >= max - 1 ? 1 : 0;
       for (;;) {
-        if (drawnAll(nums)) return true;
+        if (drawnAll(nums)) { await reBlanks(); return true; }
         if (late()) return false;
         const from = side.scrollLeft, next = await sideNext(dir), mark = sideProbe();
         side.scrollLeft = next;
@@ -1479,6 +1643,7 @@
       // Across the whole width and still short: give a slow grid a moment.
       await sleep(100);
       readWide();
+      await reBlanks();
       return true;
     };
     // The merged cells as rows. When time ran out, rows read only in part
@@ -1501,10 +1666,14 @@
       const shown = xs.length;
       return { columns: out.columns, rows: out.rows.slice(0, maxRows), total: out.rows.length, ...(wide.of > shown && { columnsOf: wide.of, columnsShown: shown, sideways: true }) };
     };
-    let columns = null, rows = [], idle = 0, cut = false;
+    // ended: the last step reached the bottom and nothing came in, so the
+    // read after it is the last. loadMs: the longest a list took to add rows
+    // once scrolled to its end.
+    let columns = null, rows = [], idle = 0, cut = false, ended = false, loadMs = 0, wasBottom = false, stale = 0;
     const count = () => (wide ? wide.body.size : rows.length);
+    job.count = count;
     let d = d0;
-    if (!wide) watch.observe(el, { childList: true, subtree: true });
+    for (const t of new Set([el, page ? document.body : box])) watch.observe(t, { childList: true, subtree: true, characterData: true });
     try {
       while (count() < maxRows && idle < 3) {
         let fresh = 0;
@@ -1523,30 +1692,57 @@
             const k = keyOf(d.els?.[i], texts[i], ctx);
             if (known.has(k)) return;
             known.add(k);
-            rows.push({ o: Object.fromEntries(d.columns.map((c, j) => [c, r[j]])), n: k[0] === "n" ? Number(k.slice(1)) : NaN });            fresh++;
+            rows.push({ o: Object.fromEntries(d.columns.map((c, j) => [c, r[j]])), n: k[0] === "n" ? Number(k.slice(1)) : NaN });
+            fresh++;
           });
+          for (const g of d.els || []) noteNums(g?.[0]);
           gone = new WeakSet();
         }
-        if (count() >= maxRows) break;
+        if (ended || count() >= maxRows) break;
+        // Three reads at the bottom with nothing new: content there keeps
+        // changing (a banner, a clock) without adding rows.
+        stale = wasBottom && !fresh ? stale + 1 : 0;
+        if (stale >= 3) break;
         if (late()) { cut = true; break; }
+        // At the bottom, and the list says its last row is in: done.
+        if (atBottom() && complete()) break;
         // Nothing awaited since the read, so lastRow sees the rows just read.
         const before = box.scrollTop, height = box.scrollHeight, mark = probe(), last = lastRow();
+        // A list showing fewer row elements than rows read so far draws only
+        // the rows near the screen.
+        const windowed = reused || count() > rowEls(el, kind).length + 1;
         let next = last ? last.top : before + box.clientHeight;
         // The list's end is on screen: go to the end, where more may load.
         if (last && last.bottom < before + box.clientHeight - 2) next = box.scrollHeight;
         go(Math.max(next, before + 40));
-        const w0 = Date.now();
+        // Wait for the list to draw or load. Partway down, at most 1.5 s. At
+        // the bottom, where a list that loads more adds rows, at least 1.5 s
+        // and 2.5 times the longest it took before (up to 6 s); a list that
+        // draws only the rows near the screen ends once nothing in it has
+        // changed for 300 ms, since one that loads more shows that it does.
+        const bottom = atBottom(), w0 = Date.now();
+        const wait = bottom ? Math.min(6000, Math.max(1500, loadMs * 2.5)) : 1500;
         let changed = false;
-        while (!changed && Date.now() - w0 < 1500) {
-          await sleep(80);
-          changed = probe() !== mark || box.scrollHeight > height;
+        while (!changed && Date.now() - w0 < wait) {
+          await sleep(bottom ? 50 : 80);
+          noteGone(watch.takeRecords());
+          // Partway down, the list redrew and went quiet: drawn, even when
+          // its rows read the same as before.
+          changed = probe() !== mark || box.scrollHeight > height || (!bottom && lastMut > w0 && Date.now() - lastMut >= 100);
+          if (!changed && bottom && windowed && Date.now() - Math.max(w0, lastMut) >= 300) break;
         }
+        if (changed && bottom && box.scrollHeight > height) loadMs = Math.max(loadMs, Date.now() - w0);
         if (!wide) d = read();
+        // Still at the bottom after the wait: content that shrank can leave
+        // the scroller there for a moment before the list draws again.
+        if (bottom && !changed && atBottom()) ended = true;
+        wasBottom = bottom;
         idle = fresh || changed ? 0 : idle + (box.scrollTop === before ? 2 : 1);
       }
     } finally {
       watch.disconnect();
       if (side) side.scrollLeft = side0;
+      if (scrolls.get(String(ref)) === job) scrolls.delete(String(ref));
     }
     const done = { kind, name: tableName(el), url: location.href, scrolled: true, ...(count() >= maxRows && { capped: true }), ...(cut && { cut: Math.max(1, Math.round((Date.now() - t0) / 1000)) }) };
     if (wide) return { ...wideResult(), ...done };

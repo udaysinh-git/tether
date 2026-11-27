@@ -26,6 +26,10 @@ const text = (s) => ({ content: [{ type: "text", text: typeof s === "string" ? s
 const clip = (s, n) => { s = String(s ?? "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n - 1) + "…" : s; };
 const hostOf = (url) => { try { return new URL(url).host; } catch { return ""; } };
 
+// How often a long call reports progress, and what it says by default.
+const PROGRESS_MS = Number(process.env.TETHER_PROGRESS_MS) || 5000;
+const STILL = { wait_for_user: "Waiting for the user", wait_for: "Waiting for the page", save_pdf: "Saving the PDF", run_flow: "Running the flow", wait_for_download: "Waiting for the download", save_media: "Saving the file" };
+
 // mode "lazy" (the default): the agent starts with the core tools and loads
 // the other groups when a task needs them. mode "all": everything up front.
 export function registerTools(server, hub, agentName, { mode = "lazy", groups = [] } = {}) {
@@ -67,13 +71,38 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     return `The user sent ${fresh.length === 1 ? "a change request" : `${fresh.length} change requests`} from the Tether popup:\n${lines.join("\n")}\nRead ${fresh.length === 1 ? "it" : "them"} in full with get_requests, do what it asks, then call resolve_request.`;
   };
 
+  // A call that runs long tells a client that asked for progress (it sent a
+  // progressToken) that it is still going, every PROGRESS_MS, so a client
+  // that resets its timeout on progress keeps waiting. run gets a context
+  // whose status() a tool may set to say how far it got. call_tool leaves
+  // this to the tool it calls.
   const tool = (name, description, inputSchema, run) => {
-    const handler = async (args) => {
+    const handler = async (args, extra = {}) => {
+      const ctx = { status: null, signal: extra.signal };
+      const token = extra._meta?.progressToken;
+      let timer, over = false;
+      if (token !== undefined && name !== "call_tool" && extra.sendNotification) {
+        const t0 = Date.now();
+        let busy = false, n = 0;
+        timer = setInterval(async () => {
+          if (busy) return;
+          busy = true;
+          try {
+            const said = ctx.status ? await Promise.race([ctx.status().catch(() => ""), new Promise((r) => setTimeout(r, 3000, ""))]) : "";
+            const s = Math.round((Date.now() - t0) / 1000);
+            if (!over) await extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: ++n, message: `${said || STILL[name] || "Still working"} (${s} s)` } });
+          } catch {}
+          busy = false;
+        }, PROGRESS_MS);
+      }
       let res;
       try {
-        res = await run(args);
+        res = await run(args, ctx, extra);
       } catch (err) {
         res = { isError: true, content: [{ type: "text", text: err.message || String(err) }] };
+      } finally {
+        over = true;
+        clearInterval(timer);
       }
       const notice = requestNotice(name);
       if (notice) res = { ...res, content: [...res.content, { type: "text", text: notice }] };
@@ -347,11 +376,24 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     "extract_table",
     "Read a table or a list of similar items (orders, results) as rows. Without ref it lists them.",
     { tab, ref: ref.optional(), format: z.enum(["markdown", "csv", "json"]).optional(), scroll_to_end: z.boolean().optional().describe("Load every row first."), max_rows: z.number().int().optional() },
-    async (a) => {
+    async (a, ctx) => {
       needs070(a, "extract tables");
       const { handle } = hub.resolveTab(a.tab);
-      if (a.scroll_to_end) hub.activity(agentName(), "extract_table", handle, "is reading a list");
-      const r = await hub.callTab(handle, "tables", { ref: a.ref, scrollToEnd: a.scroll_to_end, maxRows: a.max_rows ?? 5000 }, a.scroll_to_end ? 240000 : 45000);
+      let r;
+      if (a.scroll_to_end && a.ref) {
+        hub.activity(agentName(), "extract_table", handle, "is reading a list");
+        // Progress is the rows read so far. A caller that gives up (cancels)
+        // stops the scrolling; the page's own 120 s limit covers the rest.
+        const ask = (p) => hub.callTab(handle, "tables", { ref: a.ref, ...p }, 5000);
+        ctx.status = async () => { const p = await ask({ progress: true }); return typeof p?.rows === "number" ? `Read ${p.rows} row${p.rows === 1 ? "" : "s"} so far` : ""; };
+        const stop = () => ask({ stop: true }).catch(() => {});
+        ctx.signal?.addEventListener("abort", stop, { once: true });
+        try {
+          r = await hub.callTab(handle, "tables", { ref: a.ref, scrollToEnd: true, maxRows: a.max_rows ?? 5000 }, 240000);
+        } finally {
+          ctx.signal?.removeEventListener("abort", stop);
+        }
+      } else r = await hub.callTab(handle, "tables", { ref: a.ref, maxRows: a.max_rows ?? 5000 }, 45000);
       if (!a.ref) {
         if (!r.found?.length) return text("No tables or lists of similar items on this page. read_text gets its text.");
         return text(`Found on the page (pass a ref to read one):\n${r.found.map((f) => `  ${f.ref} ${f.kind}${f.name ? ` “${f.name}”` : ""}: ${f.rows} row${f.rows === 1 ? "" : "s"}; ${f.columns.join(", ")}${f.columnsOf ? ` (${f.columnsShown} of ${f.columnsOf} columns drawn${f.sideways ? "; scroll_to_end reads them all" : ""})` : ""}`).join("\n")}`);
@@ -535,7 +577,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
 
   tool(
     "wait_for_user",
-    "Hand a tab to the user and wait. With message, the page shows it with a Done button: use it for CAPTCHAs, 2FA codes, logins, payments or any choice that is theirs. Without message, it waits for the user to resume a tab they paused. Returns when they press Done or Resume, or at the timeout.",
+    "Hand a tab to the user and wait. With message, the page shows it with a Done button: use it for CAPTCHAs, 2FA codes, logins, payments or any choice that is theirs. Without message, it waits for the user to resume a tab they paused or close a dialog only they can answer. Returns when they press Done or Resume, or at the timeout.",
     { tab, message: z.string().optional().describe("What the user should do, in one or two sentences."), timeout_seconds: z.number().int().optional().describe("Default 300, at most 900.") },
     async (a) => {
       const secs = Math.min(Math.max(a.timeout_seconds ?? 300, 5), 900);
@@ -969,13 +1011,13 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     "call_tool",
     "Call a Tether tool by name with its arguments. Only needed when a tool that load_tools described hasn't appeared in your tool list.",
     { name: z.string(), arguments: z.record(z.string(), z.any()).optional() },
-    async (a) => {
+    async (a, _ctx, extra) => {
       const t = registered.get(a.name);
       if (!t || LOADERS.includes(a.name)) throw new Error(`No Tether tool called ${a.name}. Groups you can load with load_tools: ${groupNames.join(", ")}.`);
       load(t.group);
       const parsed = z.object(t.inputSchema).safeParse(a.arguments || {});
       if (!parsed.success) throw new Error(`Wrong arguments for ${a.name}: ${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ")}\n\n${describeTool(a.name)}`);
-      return t.handler(parsed.data);
+      return t.handler(parsed.data, extra);
     }
   );
 

@@ -15,7 +15,8 @@ import { GROUPS } from "../host/annotations.js";
 const root = path.resolve(import.meta.dirname, "..");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "tether-tools-"));
 const PORT = 47897;
-const env = { ...process.env, TETHER_HOME: home, TETHER_PORT: String(PORT) };
+// Long calls report progress every 300 ms here, not every 5 s.
+const env = { ...process.env, TETHER_HOME: home, TETHER_PORT: String(PORT), TETHER_PROGRESS_MS: "300" };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const ok = (c, m) => {
   if (!c) { console.error("FAIL:", m, "\n   last output:", String(globalThis.lastOut || "").slice(0, 900)); process.exitCode = 1; }
@@ -162,6 +163,48 @@ try {
   ok(t.r.isError && /No tab is shared|No browser is connected/.test(t.text), "run_flow needs a shared tab");
   t = await call("delete_flow", { name: "Find order" });
   ok(/Deleted flow/.test(t.text) && (await call("list_flows")).text.includes("No flows saved"), "delete_flow removes it");
+
+  // ---- long calls report progress
+  // A stand-in for the extension: its scroll_to_end takes 3 s and counts
+  // rows as it goes; it answers progress and stop calls while it runs.
+  {
+    const { WebSocket } = await import("ws");
+    const ext = new WebSocket(`ws://127.0.0.1:${PORT}/ext`, { origin: "chrome-extension://tether-test" });
+    let rows = 0, stopped = false, polls = 0;
+    ext.on("open", () => ext.send(JSON.stringify({ type: "hello", key: "test-test-test-test", browser: "Chrome", version: "0.7.0", tabs: [{ id: 5, url: "https://example.com/list", title: "List", shared: true, active: true }] })));
+    ext.on("message", async (raw) => {
+      const m = JSON.parse(raw);
+      if (m.type !== "call") return;
+      const reply = (result) => ext.send(JSON.stringify({ type: "result", id: m.id, result }));
+      const p = m.params;
+      if (p.progress) { polls++; return reply({ rows, seconds: 1 }); }
+      if (p.stop) { stopped = true; return reply({ rows }); }
+      if (m.method === "tables" && p.scrollToEnd) {
+        stopped = false;
+        rows = 0;
+        for (const t0 = Date.now(); Date.now() - t0 < 3000 && !stopped; rows += 10) await wait(100);
+        return reply({ columns: ["n"], rows: [["1"], ["2"]], total: 2, kind: "list", name: "Feed", url: "https://example.com/list", scrolled: true });
+      }
+      if (m.method === "waitFor") { await wait(1500); return reply({ note: "Waited." }); }
+      reply({});
+    });
+    for (let i = 0; i < 40 && !/chrome:5/.test((await call("list_tabs")).text); i++) await wait(100);
+    const seen = [];
+    const r = await client.callTool({ name: "extract_table", arguments: { tab: "chrome:5", ref: "e1", scroll_to_end: true } }, undefined, { timeout: 1200, resetTimeoutOnProgress: true, onprogress: (p) => seen.push(p) });
+    const said = seen.map((p) => p.message);
+    ok(/list “Feed”: 2 rows/.test(r.content[0].text) && seen.length >= 3 && seen.every((p, i) => !i || p.progress > seen[i - 1].progress) && said.some((m) => /^Read [1-9]\d* rows so far \(\d+ s\)$/.test(m)), `a 3 s scroll_to_end outlives a 1.2 s client timeout when the client resets it on progress (${seen.length} notices, last: ${said.at(-1)})`);
+    const w = [];
+    await client.callTool({ name: "wait_for", arguments: { tab: "chrome:5", ms: 100 } }, undefined, { timeout: 1000, resetTimeoutOnProgress: true, onprogress: (p) => w.push(p.message) });
+    ok(w.some((m) => /^Waiting for the page \(\d+ s\)$/.test(m)), `other long tools report progress too (${w[0]})`);
+    let err = null;
+    await client.callTool({ name: "extract_table", arguments: { tab: "chrome:5", ref: "e1", scroll_to_end: true } }, undefined, { timeout: 800 }).catch((e) => { err = e; });
+    for (let i = 0; i < 30 && !stopped; i++) await wait(100);
+    ok(err && /timed out/i.test(err.message) && stopped, `a client that doesn't ask for progress still times out, and its cancel stops the scrolling (${err?.message})`);
+    const before = polls;
+    await client.callTool({ name: "extract_table", arguments: { tab: "chrome:5", ref: "e1", scroll_to_end: true } });
+    ok(polls === before, "without a progress token nothing polls the page");
+    ext.close();
+  }
 } catch (e) {
   console.error("FAIL: threw", e);
   process.exitCode = 1;
