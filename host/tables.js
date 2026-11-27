@@ -41,13 +41,15 @@ export function writeTable({ columns, rows, host, name, format = "csv" }) {
 
 // The first line of an extract_table result. r.cut is the seconds spent
 // scrolling when scroll_to_end ran out of time; r.capped means it stopped at
-// max_rows.
+// max_rows. r.columnsOf is set when the grid drew only r.columnsShown of
+// its columns (it leaves out the ones scrolled off to the side).
 export function tableSummary(r) {
   const n = r.rows.length;
   let s = `${r.kind}${r.name ? ` “${r.name}”` : ""}: ${n} row${n === 1 ? "" : "s"}${r.total > n ? ` of ${r.total}` : ""}`;
   if (r.cut) s += `, cut short after ${r.cut} s of scrolling, so there may be more rows below`;
   else if (r.capped) s += ", stopped scrolling at max_rows, so there may be more rows below";
   else if (r.scrolled) s += ", after scrolling to the end";
+  if (r.columnsOf > r.columnsShown) s += `. Only ${r.columnsShown} of its ${r.columnsOf} columns are here: the grid draws just the columns in view, so the others are missing`;
   return s;
 }
 

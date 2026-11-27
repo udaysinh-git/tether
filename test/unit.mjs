@@ -262,6 +262,8 @@ const cli = process.platform === "win32" ? "C:\\Users\\me\\AppData\\Roaming\\npm
   ok(/3 rows, cut short after 120 s of scrolling, so there may be more rows below$/.test(tableSummary({ ...r3, cut: 120 })), "a scroll that ran out of time says there may be more");
   ok(/3 rows of 5, stopped scrolling at max_rows, so there may be more/.test(tableSummary({ ...r3, total: 5, capped: true })), "a scroll stopped by max_rows says so");
   ok(tableSummary({ kind: "table", rows: [[1]], total: 1 }) === "table: 1 row", "no scroll, no note");
+  ok(/3 rows, after scrolling to the end\. Only 10 of its 30 columns are here: the grid draws just the columns in view/.test(tableSummary({ ...r3, columnsOf: 30, columnsShown: 10 })), "a grid that drew only some columns says how many are missing");
+  ok(!/columns/.test(tableSummary({ ...r3, columnsOf: 4, columnsShown: 4 })), "a grid with every column drawn gets no column note");
 
   process.env.TETHER_DOWNLOADS = path.join(tmp, "dl");
   const { imagesToPdf, pageCount, pdfName, writePdf } = await import("../host/pdf.js");

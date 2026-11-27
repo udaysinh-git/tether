@@ -812,6 +812,8 @@ async function groupTab(tabId, agent) {
   try {
     if (gid != null) {
       await api.tabs.group({ groupId: gid, tabIds: [tabId] });
+      agentGroups.set(key, gid);
+      await nameGroup(gid, agent);
       return;
     }
   } catch {} // the group is gone
@@ -822,12 +824,40 @@ async function groupTab(tabId, agent) {
   } catch {}
 }
 
+// Names a group after its agent unless it already has a name: one Tether gave
+// it, or one the user typed. Needs the optional tabGroups permission.
 async function nameGroup(gid, agent) {
   const tg = api.tabGroups;
   if (!tg?.update) return;
   if (!(await api.permissions.contains({ permissions: ["tabGroups"] }).catch(() => false))) return;
+  const g = await tg.get(gid).catch(() => null);
+  if (!g || g.title) return;
   await tg.update(gid, { title: agent, color: groupColor(agent) }).catch(() => {});
 }
+
+// Once the user allows tabGroups, name the groups that already hold an agent's
+// tabs. Worked out from the shared tabs, so it also covers groups made before
+// the worker last restarted.
+async function nameAgentGroups() {
+  await ready;
+  const seen = new Set();
+  for (const [id, v] of state.shared) {
+    if (v.by !== "agent") continue;
+    const t = await api.tabs.get(id).catch(() => null);
+    const gid = t?.groupId ?? -1;
+    if (gid === -1 || seen.has(gid)) continue;
+    seen.add(gid);
+    const agent = v.agent || "Agent";
+    agentGroups.set(`${t.windowId}:${agent}`, gid);
+    await nameGroup(gid, agent);
+  }
+}
+
+// Chromium hands a permission granted now to the running worker straight
+// away (checked in Chromium 159), and Firefox to the running background page.
+api.permissions?.onAdded?.addListener((p) => {
+  if (p.permissions?.includes("tabGroups")) nameAgentGroups();
+});
 
 async function startSession({ agent, reason, url, mode = "window" }) {
   const s = await settings();
@@ -2934,7 +2964,11 @@ async function sized(tabId, data, maxSide) {
 const DEVICES = {
   "iPhone 15": { width: 393, height: 852, scale: 3, mobile: true, touch: true, ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPhone", meta: { brands: [], platform: "iOS", platformVersion: "17.5", architecture: "", model: "iPhone", mobile: true } },
   "Pixel 8": { width: 412, height: 915, scale: 2.625, mobile: true, touch: true, ua: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36", platform: "Linux armv8l", meta: { brands: [{ brand: "Chromium", version: "126" }, { brand: "Google Chrome", version: "126" }, { brand: "Not/A)Brand", version: "8" }], platform: "Android", platformVersion: "14.0.0", architecture: "", model: "Pixel 8", mobile: true } },
-  iPad: { width: 820, height: 1180, scale: 2, mobile: true, touch: true, ua: "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", platform: "iPad", meta: { brands: [], platform: "iOS", platformVersion: "17.5", architecture: "", model: "iPad", mobile: true } },
+  // Safari on an iPad asks for desktop sites by default: the Mac user agent and
+  // platform, told apart from a Mac only by touch. It still honours the page's
+  // viewport tag, which is what mobile: true does here. Safari has no client
+  // hints; these say a Mac that isn't mobile.
+  iPad: { width: 820, height: 1180, scale: 2, mobile: true, touch: true, ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", platform: "MacIntel", meta: { brands: [], platform: "macOS", platformVersion: "10.15.7", architecture: "", model: "", mobile: false } },
   laptop: { width: 1280, height: 800, scale: 1, mobile: false, touch: false },
 };
 const NETWORKS = {
@@ -3538,10 +3572,9 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true };
       }
       case "tabGroupsGranted":
-        // Chrome may not give a permission granted now to the running worker.
-        if (!api.tabGroups?.update) setTimeout(() => api.runtime.reload(), 300);
-        else for (const [k, gid] of agentGroups) nameGroup(gid, k.split(":").slice(1).join(":"));
-        return { ok: true, reload: !api.tabGroups?.update };
+        // permissions.onAdded does the same; this lets the settings page wait for it.
+        await nameAgentGroups();
+        return { ok: true };
       case "setSettings": {
         const patch = {};
         if ("key" in msg) patch.key = String(msg.key).trim();

@@ -21,6 +21,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const TRUSTED = !process.argv.includes("--fallback");
 console.log(`-- pages (${TRUSTED ? "debugger" : "page world"})`);
 
+// Rows for the table pages below. Some rows are exact copies of the row
+// before them: real duplicates that must survive a scroll.
+const stockRows = Array.from({ length: 150 }, (_, i) => (i % 10 === 5 ? i - 1 : i)).map((i) => [`Pen ${i}`, i % 2 ? "South" : "North", `$${i % 9}`, String(i % 4)]);
+const cellRows = Array.from({ length: 100 }, (_, i) => (i % 10 === 3 ? i - 1 : i)).map((i) => [`r${i}a`, `r${i}b`, `r${i}c`]);
+const dupeRows = Array.from({ length: 300 }, (_, i) => (i % 7 === 3 ? i - 1 : i)).map((i) => [`Order ${i}`, `$${i % 5}`]);
+const feedRows = Array.from({ length: 60 }, (_, i) => (i % 5 === 2 || i % 5 === 3 ? i - (i % 5) + 1 : i)).map((i) => [`Tea ${i}`, `${i % 3} cups`]);
+
 const pages = {
   "/": `<!doctype html><title>Start</title><h1>Start</h1><a href="/later">Go later</a>`,
   "/later": `<!doctype html><title>Later</title><h1>Arrived</h1>`,
@@ -64,11 +71,51 @@ function draw() { const a = Math.max(0, Math.floor(vbox.scrollTop / 30) - 2), b 
 draw(); vbox.addEventListener('scroll', draw);
 </script>
 <div role="grid" aria-label="Events"><div role="row"><span role="columnheader">Id</span><span role="columnheader">Event</span></div>
-<div id="gview" style="height:200px;overflow:auto"><div id="gin" style="position:relative;height:3600px"></div></div></div>
+<div id="gview" style="height:200px;overflow:auto"><div id="gin" role="row" style="position:relative;height:3600px"></div></div></div>
 <script>
 const gview = document.getElementById('gview'), gin = document.getElementById('gin');
 function gdraw() { const a = Math.max(0, Math.floor(gview.scrollTop / 30) - 1), b = Math.min(120, Math.floor(gview.scrollTop / 30) + 8); gin.textContent = ''; for (let i = a; i < b; i++) { const d = document.createElement('div'); d.setAttribute('role', 'row'); d.style.cssText = 'position:absolute;left:0;right:0;height:30px;top:' + i * 30 + 'px'; d.innerHTML = '<span role="gridcell">E' + i + '</span> <span role="gridcell">event ' + i + '</span>'; gin.append(d); } }
 gdraw(); gview.addEventListener('scroll', gdraw);
+</script>`,
+  // A grid shaped like AG Grid 32: pinned columns in their own containers,
+  // each with its own row element for the same aria-rowindex; new rows go in
+  // at the start of each container, so the DOM order is not the row order;
+  // column 4 of 5 is never drawn. Beside it, cells with no row element at
+  // fixed positions, like react-window's grid.
+  "/vgrid": `<!doctype html><title>Grids</title><h1>Grids</h1>
+<div role="treegrid" aria-label="Stock" aria-colcount="5" style="width:520px">
+<div role="rowgroup" style="display:flex"><div style="width:100px"><div role="row" aria-rowindex="1"><span role="columnheader" aria-colindex="1">Item</span></div></div>
+<div style="width:300px"><div role="row" aria-rowindex="1"><span role="columnheader" aria-colindex="2">Shop</span> <span role="columnheader" aria-colindex="3">Price</span></div></div>
+<div style="width:100px"><div role="row" aria-rowindex="1"><span role="columnheader" aria-colindex="5">Qty</span></div></div></div>
+<div id="sv" style="height:240px;overflow:auto;display:flex"><div id="sl" style="position:relative;width:100px;height:4500px;flex:none"></div><div id="sc" style="position:relative;width:300px;height:4500px;flex:none"></div><div id="sr" style="position:relative;width:100px;height:4500px;flex:none"></div></div></div>
+<div id="cg" style="height:200px;width:420px;overflow:auto"><div id="cgi" style="position:relative;height:3000px"></div></div>
+<script>
+const S = ${JSON.stringify(stockRows)}, sv = document.getElementById('sv'), parts = [['sl', [0]], ['sc', [1, 2]], ['sr', [3]]], drawn = new Map();
+function sdraw() {
+  const a = Math.max(0, Math.floor(sv.scrollTop / 30) - 2), b = Math.min(S.length, Math.floor(sv.scrollTop / 30) + 10);
+  for (const [i, els] of drawn) if (i < a || i >= b) { els.forEach((e) => e.remove()); drawn.delete(i); }
+  for (let i = a; i < b; i++) if (!drawn.has(i)) drawn.set(i, parts.map(([id, cols]) => { const r = document.createElement('div'); r.setAttribute('role', 'row'); r.setAttribute('aria-rowindex', i + 2); r.style.cssText = 'position:absolute;left:0;right:0;height:30px;transform:translateY(' + i * 30 + 'px)'; r.innerHTML = cols.map((c) => '<span role="gridcell" aria-colindex="' + (c === 3 ? 5 : c + 1) + '">' + S[i][c] + '</span>').join(' '); document.getElementById(id).prepend(r); return r; }));
+}
+sdraw(); sv.addEventListener('scroll', sdraw);
+const C = ${JSON.stringify(cellRows)}, cg = document.getElementById('cg'), cgi = document.getElementById('cgi');
+function cdraw() { const a = Math.max(0, Math.floor(cg.scrollTop / 30) - 1), b = Math.min(C.length, Math.floor(cg.scrollTop / 30) + 8); cgi.textContent = ''; for (let i = a; i < b; i++) for (let c = 0; c < 3; c++) { const d = document.createElement('div'); d.className = 'cell'; d.style.cssText = 'position:absolute;height:30px;width:120px;top:' + i * 30 + 'px;left:' + c * 130 + 'px'; d.textContent = C[i][c]; cgi.append(d); } }
+cdraw(); cg.addEventListener('scroll', cdraw);
+</script>`,
+  // Rows that are exact copies of the row before: in a virtualised list with
+  // no row numbers, in a list that appends at the bottom, and in a list and
+  // a table read without scrolling.
+  "/dupes": `<!doctype html><title>Dupes</title><h1>Dupes</h1>
+<h2>Virtual</h2><div id="dv" style="height:240px;overflow:auto"><div id="dvi" style="position:relative;height:9000px"></div></div>
+<h2>Feed</h2><div id="df" style="height:200px;overflow:auto"></div>
+<h2>Basket</h2><ul class="basket"><li><b class="what">Milk</b> <i class="cost">$2</i></li><li><b class="what">Bread</b> <i class="cost">$3</i></li><li><b class="what">Bread</b> <i class="cost">$3</i></li><li><b class="what">Bread</b> <i class="cost">$3</i></li><li><b class="what">Eggs</b> <i class="cost">$4</i></li></ul>
+<table aria-label="Tickets"><tr><th>Show</th><th>Seat</th></tr><tr><td>Opera</td><td>Any</td></tr><tr><td>Opera</td><td>Any</td></tr><tr><td>Ballet</td><td>A1</td></tr></table>
+<script>
+const D = ${JSON.stringify(dupeRows)}, dv = document.getElementById('dv'), dvi = document.getElementById('dvi');
+function ddraw() { const a = Math.max(0, Math.floor(dv.scrollTop / 30) - 2), b = Math.min(D.length, Math.floor(dv.scrollTop / 30) + 10); dvi.textContent = ''; for (let i = a; i < b; i++) { const d = document.createElement('div'); d.className = 'drow'; d.style.cssText = 'position:absolute;left:0;right:0;height:30px;top:' + i * 30 + 'px'; d.innerHTML = '<span class="ref">' + D[i][0] + '</span> <span class="amt">' + D[i][1] + '</span>'; dvi.append(d); } }
+ddraw(); dv.addEventListener('scroll', ddraw);
+const F = ${JSON.stringify(feedRows)}, df = document.getElementById('df'); let fn = 0;
+function fmore() { for (let i = 0; i < 15 && fn < F.length; i++, fn++) { const d = document.createElement('div'); d.className = 'frow'; d.style.height = '40px'; d.innerHTML = '<b class="tea">' + F[fn][0] + '</b> <i class="cups">' + F[fn][1] + '</i>'; df.append(d); } }
+fmore(); df.addEventListener('scroll', () => { if (df.scrollTop + df.clientHeight >= df.scrollHeight - 5) setTimeout(fmore, 100); });
 </script>`,
   "/pagefeed": `<!doctype html><title>Page feed</title><h1>Page feed</h1><div id="pf"></div><footer style="height:300px">Footer</footer>
 <script>
@@ -351,9 +398,13 @@ try {
     const names = vfile ? fs.readFileSync(vfile, "utf8").trim().split("\r\n").slice(1).map((l) => l.split(",")[0]) : [];
     ok(names.length === 500 && names.every((n, i) => n === `Row ${i}`) && /500 rows, after scrolling to the end/.test(t.text), `scroll_to_end reads every row of a virtualised list, in order (${names.length} rows in ${Date.now() - t0} ms)`);
     t = await call("extract_table");
+    // Its scroll content has role="row" around the rows, as in
+    // react-virtualized's Table; taken for the last row, it made every step 40 px.
+    const g0 = Date.now();
     t = await call("extract_table", { ref: t.text.match(/(e\d+) table “Events”/)?.[1], scroll_to_end: true, format: "csv" });
+    const gms = Date.now() - g0;
     const ids = (t.text.match(/^E\d+(?=,)/gm) || []).concat(t.text.includes(".csv") ? fs.readFileSync(t.text.match(/^(.*\.csv)$/m)[1], "utf8").match(/^E\d+(?=,)/gm) : []);
-    ok(ids.length === 120 && ids.every((x, i) => x === `E${i}`), `scroll_to_end scrolls an ARIA grid's own viewport (${ids.length} rows)`);
+    ok(ids.length === 120 && ids.every((x, i) => x === `E${i}`) && gms < 8000, `scroll_to_end scrolls an ARIA grid's own viewport, a screen at a time (${ids.length} rows in ${gms} ms)`);
     const cut = await sw.evaluate(({ id, ref }) => chrome.tabs.sendMessage(id, { cmd: "tables", ref, scrollToEnd: true, maxRows: 5000, budgetMs: 1500 }), { id: tabId, ref: vref });
     ok(cut.cut > 0 && cut.rows.length > 10 && cut.rows.length < 500, `a scroll that runs out of time returns the rows so far and says so (${cut.rows?.length} rows)`);
 
@@ -362,6 +413,52 @@ try {
     t = await call("extract_table");
     t = await call("extract_table", { ref: t.text.match(/(e\d+) list/)?.[1], scroll_to_end: true, format: "csv" });
     ok(/70 rows, after scrolling to the end/.test(t.text) && /Poster 69,Post 69/.test(t.text), "scroll_to_end loads a list that grows as the page scrolls");
+
+    // Rows as "a|b|c" strings, from the inline JSON or the file it wrote.
+    const rowsOf = (t) => {
+      const f = t.text.match(/^(.*\.json)$/m)?.[1];
+      try { return (f ? JSON.parse(fs.readFileSync(f, "utf8")) : JSON.parse(t.text.slice(t.text.indexOf("[")))).map((o) => Object.values(o).join("|")); } catch { return []; }
+    };
+    const same = (got, want) => got.length === want.length && got.every((r, i) => r === want[i].join("|"));
+    const refOf = (t, re) => t.text.split("\n").find((l) => re.test(l))?.match(/(e\d+)/)?.[1];
+
+    // A grid shaped like AG Grid 32, already scrolled part way: pinned parts
+    // of a row are joined, rows come back in aria-rowindex order, identical
+    // rows with their own row number are kept, and the column it never drew
+    // is reported.
+    await tab.goto(site + "/vgrid");
+    await wait(300);
+    t = await call("extract_table");
+    ok(/table “Stock”: \d+ rows; Item, Shop, Price, Qty \(4 of 5 columns drawn\)/.test(t.text), "pinned containers join into one row, and the listing says a column wasn't drawn");
+    const sref = refOf(t, /Stock/), cref = refOf(t, /col1, col2, col3/);
+    await ev("document.getElementById('sv').scrollTop = 1500");
+    await wait(200);
+    t = await call("extract_table", { ref: sref, scroll_to_end: true, format: "json" });
+    let got = rowsOf(t);
+    ok(same(got, stockRows) && /150 rows, after scrolling to the end\. Only 4 of its 5 columns are here/.test(t.text), `a grid with rows out of DOM order and split pinned containers comes back whole, in order, duplicates kept (${got.length} of 150)`);
+    t = await call("extract_table", { ref: cref, scroll_to_end: true, format: "json" });
+    got = rowsOf(t);
+    ok(same(got, cellRows), `cells drawn with no row element are read as rows (${got.length} of 100)`);
+
+    // Identical rows survive a scroll; a row read again is still dropped.
+    await tab.goto(site + "/dupes");
+    await wait(300);
+    t = await call("extract_table");
+    const dref = refOf(t, /“Virtual”/), fref2 = refOf(t, /“Feed”/), bref = refOf(t, /“Basket”/), tkref = refOf(t, /“Tickets”/);
+    t = await call("extract_table", { ref: dref, scroll_to_end: true, format: "json" });
+    const first = rowsOf(t);
+    ok(same(first, dupeRows), `a virtualised list with no row numbers keeps identical rows, in order (${first.length} of ${dupeRows.length})`);
+    t = await call("extract_table", { ref: dref, scroll_to_end: true, format: "json" });
+    ok(same(rowsOf(t), dupeRows), "reading it a second time returns the same rows, nothing doubled");
+    t = await call("extract_table", { ref: fref2, scroll_to_end: true, format: "json" });
+    got = rowsOf(t);
+    ok(same(got, feedRows), `a list that appends keeps identical rows, in order (${got.length} of ${feedRows.length})`);
+    t = await call("extract_table", { ref: fref2, scroll_to_end: true, format: "json" });
+    ok(same(rowsOf(t), feedRows), "and a second read of it returns the same rows");
+    t = await call("extract_table", { ref: bref, format: "json" });
+    ok(same(rowsOf(t), [["Milk", "$2"], ["Bread", "$3"], ["Bread", "$3"], ["Bread", "$3"], ["Eggs", "$4"]]), "without scrolling, identical list items all come back");
+    t = await call("extract_table", { ref: tkref, format: "json" });
+    ok(same(rowsOf(t), [["Opera", "Any"], ["Opera", "Any"], ["Ballet", "A1"]]), "without scrolling, identical table rows all come back");
 
     await tab.goto(site + "/layout");
     await wait(300);
@@ -417,6 +514,22 @@ try {
       i = await info();
       ok(i.w > 900 && !/iPhone/.test(i.ua) && !i.dark && !i.mobile, "reset puts everything back");
 
+      // An iPad's Safari asks for desktop sites: a Mac user agent and platform,
+      // touch, and the page's viewport tag still sets the layout width.
+      await call("emulate", { device: "iPad" });
+      await call("navigate", { action: "reload" });
+      i = await info();
+      const nav = await ev("({ platform: navigator.platform, touch: navigator.maxTouchPoints })");
+      ok(/^Mozilla\/5\.0 \(Macintosh; Intel Mac OS X 10_15_7\).*Version\/[\d.]+ Safari\/605\.1\.15$/.test(i.ua) && !/iPad|Mobile/.test(i.ua), `iPad sends the Mac user agent like real iPad Safari (${i.ua})`);
+      ok(nav.platform === "MacIntel" && nav.touch === 5, `iPad: navigator.platform is MacIntel and maxTouchPoints is 5 (${nav.platform}, ${nav.touch})`);
+      ok(i.mobile === false, `iPad: navigator.userAgentData.mobile is false (${i.mobile})`);
+      ok(i.w === 820, `iPad: a page with a viewport tag lays out at the iPad's width (${i.w}px)`);
+      await tab.goto(site + "/");
+      const plain = await ev("innerWidth");
+      ok(plain === 980, `iPad: a page without one gets the 980 px default, so the tag is honoured (${plain}px)`);
+      await tab.goto(site + "/device");
+      await call("emulate", { reset: true });
+
       // Stopping sharing lets go of the debugger, which ends the emulation:
       // nothing of it may be left for the next share.
       await call("emulate", { device: "Pixel 8" });
@@ -442,8 +555,79 @@ try {
     ok(g1 != null && g1 !== -1 && g1 === g2, `the agent's tabs share one tab group (${g1}, ${g2})`);
     const userTab = await sw.evaluate(async (id) => (await chrome.tabs.get(id)).groupId, tabId);
     ok(userTab === -1, "the tab the user shared stays out of the group");
+    const named = await sw.evaluate(async () => (await chrome.permissions.contains({ permissions: ["tabGroups"] })) || typeof chrome.tabGroups !== "undefined");
+    ok(!named, "without the optional permission nothing can name the group (tabGroups is absent)");
     for (const h of opened) if (h) await call("close_tab", { tab: h });
+    await sw.evaluate(() => chrome.storage.local.set({ groupTabs: false }));
+    const off = (await call("open_tab", { url: `${site}/?off` })).text.match(/Opened (\S+)/)?.[1];
+    ok((await groupOf(site + "/?off")) === -1, "with “Group the agent's tabs” off, an agent's tab goes in no group");
+    if (off) await call("close_tab", { tab: off });
+    await sw.evaluate(() => chrome.storage.local.remove("groupTabs"));
     await tab.bringToFront();
+
+    // With tabGroups allowed. Headless Chromium can't answer the permission
+    // prompt, so a copy of the build lists it as a normal permission. The
+    // grant itself is checked by hand with test/tabgroups-grant.mjs.
+    const ext2 = path.join(home, "ext-tabgroups");
+    fs.cpSync(ext, ext2, { recursive: true });
+    const man = JSON.parse(fs.readFileSync(path.join(ext2, "manifest.json"), "utf8"));
+    man.permissions.push("tabGroups");
+    delete man.optional_permissions;
+    fs.writeFileSync(path.join(ext2, "manifest.json"), JSON.stringify(man));
+    const ctx2 = await chromium.launchPersistentContext(path.join(home, "profile-tabgroups"), {
+      channel: "chromium", headless: true, viewport: null,
+      args: [`--disable-extensions-except=${ext2}`, `--load-extension=${ext2}`],
+    });
+    try {
+      let w2 = ctx2.serviceWorkers()[0] || (await ctx2.waitForEvent("serviceworker"));
+      // Kept away from any host: this browser only checks the groups.
+      await w2.evaluate(() => chrome.storage.local.set({ key: "unused", port: 1, standby: false }));
+      const groups = await w2.evaluate(async (u) => {
+        const add = async (agent) => {
+          const t = await chrome.tabs.create({ url: u, active: false });
+          state.shared.set(t.id, { by: "agent", since: Date.now(), agent });
+          await groupTab(t.id, agent);
+          return (await chrome.tabs.get(t.id)).groupId;
+        };
+        const [a1, b, a2] = [await add("claude-code"), await add("codex"), await add("claude-code")];
+        const info = async (g) => { const x = await chrome.tabGroups.get(g); return { id: g, title: x.title, color: x.color }; };
+        return { a: await info(a1), b: await info(b), same: a1 === a2, want: [groupColor("claude-code"), groupColor("codex")] };
+      }, site + "/");
+      ok(groups.a.title === "claude-code" && groups.b.title === "codex" && groups.same, `each agent's tabs go in a group named after it (${groups.a.title}, ${groups.b.title})`);
+      ok(groups.a.id !== groups.b.id && groups.a.color === groups.want[0] && groups.b.color === groups.want[1] && groups.a.color !== groups.b.color, `two agents get different groups in different colours (${groups.a.color}, ${groups.b.color})`);
+
+      // Groups made before the grant, then a worker restart that empties its
+      // memory: the grant names them from the shared tabs, and leaves a group
+      // the user named alone.
+      await w2.evaluate(async (u) => {
+        for (const [agent, title] of [["cursor", ""], ["opencode", "Mine"]]) {
+          const t = await chrome.tabs.create({ url: u + "?" + agent, active: false });
+          state.shared.set(t.id, { by: "agent", since: Date.now(), agent });
+          const g = await chrome.tabs.group({ tabIds: [t.id] });
+          if (title) await chrome.tabGroups.update(g, { title });
+        }
+        await persist();
+      }, site + "/");
+      const page2 = await ctx2.newPage();
+      const cdp2 = await ctx2.newCDPSession(page2);
+      await cdp2.send("ServiceWorker.enable");
+      await cdp2.send("ServiceWorker.stopAllWorkers");
+      await wait(500);
+      const id2 = new URL(w2.url()).host;
+      const woke = ctx2.waitForEvent("serviceworker", { timeout: 8000 }).catch(() => null);
+      await page2.goto(`chrome-extension://${id2}/options/options.html`);
+      w2 = (await woke) || ctx2.serviceWorkers().at(-1);
+      const after = await w2.evaluate(async () => {
+        const empty = agentGroups.size === 0;
+        await nameAgentGroups(); // what permissions.onAdded runs
+        const out = {};
+        for (const g of await chrome.tabGroups.query({})) out[g.title || "(none)"] = g.color;
+        return { empty, titles: Object.keys(out) };
+      });
+      ok(after.empty && after.titles.includes("cursor") && after.titles.includes("Mine") && !after.titles.includes("opencode") && !after.titles.includes("(none)"), `after a restart the grant names existing groups from the shared tabs and keeps a user's name (${after.titles.join(", ")})`);
+    } finally {
+      await ctx2.close();
+    }
   }
 
   // ---- PDF

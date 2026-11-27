@@ -934,8 +934,43 @@
   const colHead = (c) => (c.tagName === "TH" && c.getAttribute("scope") !== "row") || /columnheader/.test(c.getAttribute("role") || "");
   const headRow = (cells) => cells.some(colHead) && cells.every((c) => colHead(c) || (!/rowheader/.test(c.getAttribute("role") || "") && !squash(c.textContent) && !c.querySelector("img, svg, input, select, textarea")));
 
+  // The row number a page sets on a row element, if any. Grids set it so a
+  // row can be found again while its element is reused or out of DOM order.
+  const ROW_NUM_ATTRS = ["aria-rowindex", "row-index", "data-rowindex", "data-row-index", "aria-posinset", "data-index"];
+  const rowNumOf = (r) => r.getAttribute("aria-rowindex") || r.getAttribute("row-index") || null;
+  const colNum = (c) => Number(c.getAttribute("aria-colindex")) || 0;
+
+  // Row elements that carry the same aria-rowindex (or AG Grid's row-index)
+  // are one row: a grid with pinned columns draws each part of a row in its
+  // own container. Numbered rows are put in number order, since a grid that
+  // reuses row elements doesn't keep them in DOM order; a row without a
+  // number stays after the numbered row it follows. Returns [[element]].
+  function rowGroups(rows) {
+    const by = new Map(), groups = [];
+    let after = -Infinity;
+    for (const r of rows) {
+      const v = rowNumOf(r), n = Number(v);
+      if (v != null && Number.isFinite(n)) {
+        let g = by.get(v);
+        if (!g) { by.set(v, (g = Object.assign([], { at: n }))); groups.push(g); }
+        g.push(r);
+        after = n;
+      } else groups.push(Object.assign([r], { at: after }));
+    }
+    return by.size ? groups.map((g, i) => [g, i]).sort((a, b) => a[0].at - b[0].at || a[1] - b[1]).map(([g]) => g) : groups;
+  }
+
+  // The cells of a group of row elements, in aria-colindex order when they
+  // all have one.
+  const groupCells = (g, cellsOf) => {
+    const cells = g.flatMap(cellsOf);
+    return cells.length && cells.every(colNum) ? cells.sort((a, b) => colNum(a) - colNum(b)) : cells;
+  };
+
   // A matrix of cells, with rowspan and colspan expanded: a spanned row gets
-  // the value again, a spanned column only in headers.
+  // the value again, a spanned column only in headers. A cell with an
+  // aria-colindex goes in that column, so a grid that leaves out the columns
+  // off screen still lines its cells up with their headers.
   function matrix(rows, cellsOf) {
     const grid = [], kinds = [];
     rows.forEach((tr, y) => {
@@ -945,6 +980,8 @@
       kinds[y] = headRow(cells) ? "head" : "body";
       for (const c of cells) {
         while (grid[y][x] !== undefined) x++;
+        const at = colNum(c) - 1;
+        if (at > x && grid[y][at] === undefined) x = at;
         const v = cellValue(c);
         const cs = Math.max(1, Math.min(Number(c.colSpan || c.getAttribute("aria-colspan")) || 1, 50));
         let rs = Number(c.rowSpan ?? c.getAttribute("aria-rowspan") ?? 1);
@@ -960,19 +997,26 @@
     return { grid, kinds };
   }
 
-  function gridToData(grid, kinds, inHead) {
+  // groups[y] is the row elements behind grid row y; the result's els holds
+  // them for each data row, so a scroll can tell rows apart.
+  function gridToData(grid, kinds, inHead, groups) {
     let heads = [];
     let i = 0;
     while (i < grid.length && (kinds[i] === "head" || inHead?.[i])) heads.push(grid[i++]);
-    const body = grid.slice(i).filter((r) => r && r.some((c) => c?.t || c?.href));
+    const keep = [];
+    for (let y = i; y < grid.length; y++) if (grid[y]?.some((c) => c?.t || c?.href)) keep.push(y);
     const width = Math.max(0, ...grid.map((r) => r?.length || 0));
-    const names = [];
-    for (let x = 0; x < width; x++) {
+    // Columns no row has a cell in are gaps left by aria-colindex.
+    const xs = [...Array(width).keys()].filter((x) => grid.some((r) => r?.[x] !== undefined));
+    const names = xs.map((x) => {
       const parts = [];
       for (const h of heads) { const t = h?.[x]?.t; if (t && parts[parts.length - 1] !== t) parts.push(t); }
-      names.push(parts.join(" / ") || `col${x + 1}`);
-    }
-    return withLinks(names, body.map((r) => names.map((_, x) => r[x] || { t: "", href: "" })));
+      return parts.join(" / ") || `col${x + 1}`;
+    });
+    const d = withLinks(names, keep.map((y) => xs.map((x) => grid[y][x] || { t: "", href: "" })));
+    d.els = keep.map((y) => groups?.[y]);
+    d.shown = xs.length;
+    return d;
   }
 
   // A column whose cells are links gets a "<name> link" column next to it.
@@ -990,16 +1034,25 @@
     return { columns: cols.map((c) => { const k = seen.get(c) || 0; seen.set(c, k + 1); return k ? `${c} ${k + 1}` : c; }), rows: out };
   }
 
+  // The row elements of an ARIA grid. One holding other rows is a wrapper
+  // (react-virtualized's Table gives its scroll content role="row").
+  const ariaRows = (el) => [...el.querySelectorAll('[role="row"]')].filter((r) => r.closest(TABLE_SEL) === el && !r.querySelector('[role="row"]'));
+
+  // A grid that says it has more columns (aria-colcount) than it drew has
+  // left out the ones off screen: d.of says how many there are.
   function tableData(el) {
     if (el.tagName === "TABLE") {
-      const rows = [...el.rows].filter((r) => r.closest("table") === el);
-      const { grid, kinds } = matrix(rows, (tr) => [...tr.cells]);
-      const inHead = rows.map((r) => r.parentElement?.tagName === "THEAD");
-      return gridToData(grid, kinds, inHead);
+      const groups = rowGroups([...el.rows].filter((r) => r.closest("table") === el));
+      const { grid, kinds } = matrix(groups, (g) => groupCells(g, (tr) => [...tr.cells]));
+      const inHead = groups.map((g) => g[0].parentElement?.tagName === "THEAD");
+      return gridToData(grid, kinds, inHead, groups);
     }
-    const rows = [...el.querySelectorAll('[role="row"]')].filter((r) => r.closest(TABLE_SEL) === el);
-    const { grid, kinds } = matrix(rows, (r) => [...r.querySelectorAll('[role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"]')].filter((c) => c.closest('[role="row"]') === r));
-    return gridToData(grid, kinds);
+    const groups = rowGroups(ariaRows(el));
+    const { grid, kinds } = matrix(groups, (g) => groupCells(g, (r) => [...r.querySelectorAll('[role="cell"], [role="gridcell"], [role="columnheader"], [role="rowheader"]')].filter((c) => c.closest('[role="row"]') === r)));
+    const d = gridToData(grid, kinds, null, groups);
+    const of = Number(el.getAttribute("aria-colcount"));
+    if (of > d.shown) d.of = of;
+    return d;
   }
 
   const sig = (el) => el.tagName + "." + [...el.classList].filter((c) => !/\d/.test(c)).sort().join(".");
@@ -1039,11 +1092,26 @@
       const r = rows[rows.length - 1];
       if (k.tagName === "DT") {
         if (lastDt && r) r[0] = { t: squash(`${r[0].t}, ${v.t}`), href: "" };
-        else rows.push([v, { t: "", href: "" }]);
+        else rows.push(Object.assign([v, { t: "", href: "" }], { el: k }));
       } else if (r) r[1] = r[1].t ? { t: `${r[1].t}; ${v.t}`, href: "" } : v;
       lastDt = k.tagName === "DT";
     }
-    return withLinks(["term", "description"], rows.filter((r) => r[0].t || r[1].t));
+    const kept = rows.filter((r) => r[0].t || r[1].t);
+    return Object.assign(withLinks(["term", "description"], kept), { els: kept.map((r) => [r.el]) });
+  }
+
+  // Cells drawn one by one at fixed positions, with no element for the row
+  // (react-window's and react-virtualized's Grid): cells sharing a top edge
+  // are a row, ordered by their left edge. Null if items aren't laid out so.
+  function cellGrid(items) {
+    if (items.length < 4 || items.some((k) => getComputedStyle(k).position !== "absolute" || pieces(k).length > 1)) return null;
+    const at = items.map((k) => { const b = k.getBoundingClientRect(); return { k, y: Math.round(b.top), x: Math.round(b.left) }; });
+    const ys = [...new Set(at.map((a) => a.y))].sort((a, b) => a - b), xs = [...new Set(at.map((a) => a.x))].sort((a, b) => a - b);
+    if (xs.length < 2 || ys.length > items.length / 2) return null;
+    const rows = ys.map((y) => xs.map((x) => { const a = at.find((a) => a.y === y && a.x === x); return a ? cellValue(a.k) : { t: "", href: "" }; }));
+    const els = ys.map((y) => at.filter((a) => a.y === y).sort((a, b) => a.x - b.x).map((a) => a.k));
+    const keep = rows.map((r, i) => i).filter((i) => rows[i].some((c) => c.t || c.href));
+    return Object.assign(withLinks(xs.map((_, i) => `col${i + 1}`), keep.map((i) => rows[i])), { els: keep.map((i) => els[i]) });
   }
 
   // The text pieces of one list item, keyed by their path inside it.
@@ -1107,12 +1175,13 @@
 
   function listData(el, items) {
     if (!items && isDl(el)) return dlData(el);
-    return listToData((items || repeating(el) || []).map(pieces));
+    items ||= repeating(el) || [];
+    return cellGrid(items) || Object.assign(listToData(items.map(pieces)), { els: items.map((k) => [k]) });
   }
 
   // The elements that hold one row each, for scrolling.
   function rowEls(el, kind) {
-    if (kind === "table") return el.tagName === "TABLE" ? [...el.rows].filter((r) => r.closest("table") === el) : [...el.querySelectorAll('[role="row"]')].filter((r) => r.closest(TABLE_SEL) === el);
+    if (kind === "table") return el.tagName === "TABLE" ? [...el.rows].filter((r) => r.closest("table") === el) : ariaRows(el);
     if (isDl(el)) return [...el.querySelectorAll(":scope > dt, :scope > div > dt")];
     return repeatGroup(el) || [];
   }
@@ -1160,7 +1229,7 @@
   async function tables({ ref, maxRows = 5000, scrollToEnd, budgetMs }) {
     if (!ref) {
       const found = findTables().slice(0, 15);
-      return { found: found.map((f) => ({ ref: refFor(f.el), kind: f.kind, name: tableName(f.el), rows: f.data.rows.length, columns: f.data.columns.slice(0, 12) })) };
+      return { found: found.map((f) => ({ ref: refFor(f.el), kind: f.kind, name: tableName(f.el), rows: f.data.rows.length, columns: f.data.columns.slice(0, 12), ...(f.data.of && { columnsOf: f.data.of, columnsShown: f.data.shown }) })) };
     }
     let el = byRef(ref);
     const asTable = tableOf(el);
@@ -1177,18 +1246,21 @@
     }
     const kind = el.matches(TABLE_SEL) ? "table" : "list";
     const read = () => (kind === "table" ? tableData(el) : listData(el));
+    // A grid that drew only some of its columns says how many it has.
+    const cols = (d) => (d.of ? { columnsOf: d.of, columnsShown: d.shown } : {});
     if (!scrollToEnd) {
       const d = read();
-      return { ...d, rows: d.rows.slice(0, maxRows), total: d.rows.length, kind, name: tableName(el), url: location.href };
+      return { columns: d.columns, rows: d.rows.slice(0, maxRows), total: d.rows.length, kind, name: tableName(el), url: location.href, ...cols(d) };
     }
     // Scroll through the list and merge what comes in. A virtualised list
     // keeps only the rows near the screen, so each step moves the last row
-    // read to the top (nothing is skipped) and rows are merged by text. On a
-    // list that grows at the bottom, that is the same as going to the end.
+    // read to the top (nothing is skipped) and a row read again is dropped.
+    // On a list that grows at the bottom, that is the same as going to the end.
     // From a row up, so a grid that scrolls inside its own viewport is found.
     const box = scrollerFor(rowEls(el, kind).at(-1) || el);
-    const page =box === document.scrollingElement || box === document.documentElement;
+    const page = box === document.scrollingElement || box === document.documentElement;
     const boxTop = () => (page ? 0 : box.getBoundingClientRect().top + box.clientTop);
+    const boxLeft = () => (page ? 0 : box.getBoundingClientRect().left + box.clientLeft);
     const go = (y) => { box.scrollTop = y; if (page) window.scrollTo(0, y); };
     // Where in the scroller the list's last rendered row is.
     const lastRow = () => {
@@ -1203,22 +1275,53 @@
     const probe = () => { const rs = rowEls(el, kind); return `${rs.length}\u0002${rs[0]?.textContent}\u0002${rs[rs.length - 1]?.textContent}`; };
     const budget = Math.min(Number(budgetMs) || SCROLL_BUDGET, SCROLL_BUDGET);
     const t0 = Date.now();
-    // Start at the top of the list.
-    const top = el.getBoundingClientRect().top + box.scrollTop - boxTop();
+    // Start at the top of the list. A grid holding its own scroller (the list
+    // element contains the box) starts at the top of that box.
+    const top = !page && el.contains(box) ? 0 : el.getBoundingClientRect().top + box.scrollTop - boxTop();
     if (box.scrollTop > top) { go(Math.max(0, top)); await new Promise((r) => setTimeout(r, 300)); }
-    const seen = new Set();
+    // Which row each read row is, so a row read again in the next step is
+    // dropped while two rows that only read the same are both kept. In order:
+    // 1. a row number the page sets (aria-rowindex, AG Grid's row-index,
+    //    data-rowindex, aria-posinset, data-index), when every row of the
+    //    first read has one and no two share it;
+    // 2. the same element still showing the same text (a list that appends
+    //    keeps its elements, even if something above them changes height);
+    // 3. where the row sits in the scrolled content, with its text (a
+    //    virtualised list draws a row again at the same place).
+    // Rows with a number come back in number order.
+    const known = new Set(), had = new WeakMap();
+    let numAttr;
+    const pickNum = (els) => {
+      const firsts = els.map((g) => g?.[0]);
+      if (firsts.length < 2 || firsts.some((r) => !r)) return null;
+      return ROW_NUM_ATTRS.find((a) => { const vs = firsts.map((r) => r.getAttribute(a)); return vs.every((v) => v != null && v !== "") && new Set(vs).size === vs.length; }) || null;
+    };
+    const keyOf = (g, text) => {
+      const r = g?.[0];
+      if (!r) return "t" + text;
+      const n = numAttr && r.getAttribute(numAttr);
+      if (n != null && n !== "") return "n" + n;
+      const was = had.get(r);
+      if (was?.text === text) return was.key;
+      const b = r.getBoundingClientRect();
+      const key = `p${Math.round(b.top + box.scrollTop - boxTop())},${Math.round(b.left + box.scrollLeft - boxLeft())}\u0001${text}`;
+      had.set(r, { text, key });
+      return key;
+    };
     let columns = null, rows = [], idle = 0, cut = false;
     let d = read();
     while (rows.length < maxRows && idle < 3) {
       if (!columns || d.columns.length > columns.length) columns = d.columns;
+      if (numAttr === undefined && d.rows.length) numAttr = pickNum(d.els || []);
       let fresh = 0;
-      for (const r of d.rows) {
-        const k = r.join("\u0001");
-        if (seen.has(k)) continue;
-        seen.add(k);
-        rows.push(Object.fromEntries(d.columns.map((c, i) => [c, r[i]])));
+      d.rows.forEach((r, i) => {
+        if (rows.length >= maxRows) return;
+        const k = keyOf(d.els?.[i], r.join("\u0001"));
+        if (known.has(k)) return;
+        known.add(k);
+        rows.push({ o: Object.fromEntries(d.columns.map((c, j) => [c, r[j]])), n: k[0] === "n" ? Number(k.slice(1)) : NaN });
         fresh++;
-      }
+      });
       if (rows.length >= maxRows) break;
       if (Date.now() - t0 > budget) { cut = true; break; }
       // Nothing awaited since the read, so lastRow sees the rows just read.
@@ -1236,8 +1339,9 @@
       d = read();
       idle = fresh || changed ? 0 : idle + (box.scrollTop === before ? 2 : 1);
     }
-    const out = rows.slice(0, maxRows).map((o) => columns.map((c) => o[c] ?? ""));
-    return { columns, rows: out, total: rows.length, kind, name: tableName(el), url: location.href, scrolled: true, ...(rows.length >= maxRows && { capped: true }), ...(cut && { cut: Math.round((Date.now() - t0) / 1000) }) };
+    if (rows.every((r) => Number.isFinite(r.n))) rows.sort((a, b) => a.n - b.n);
+    const out = rows.slice(0, maxRows).map(({ o }) => columns.map((c) => o[c] ?? ""));
+    return { columns, rows: out, total: rows.length, kind, name: tableName(el), url: location.href, scrolled: true, ...(rows.length >= maxRows && { capped: true }), ...(cut && { cut: Math.round((Date.now() - t0) / 1000) }), ...cols(d) };
   }
 
   // ---- uploads

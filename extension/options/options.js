@@ -173,12 +173,10 @@ document.addEventListener("click", async (e) => {
   if (t.id === "groupTabs") return api.storage.local.set({ groupTabs: flip(t) });
   if (t.id === "nameGroups") {
     e.preventDefault();
-    if (await api.permissions.request({ permissions: ["tabGroups"] })) {
-      const r = await send({ type: "tabGroupsGranted" });
-      if (r?.reload) $("groupsNote").textContent = "Tether is restarting to start naming groups. Agents reconnect by themselves.";
-      else load();
-    }
-    return;
+    // Firefox only asks if request() is the first thing the click does.
+    const granted = await api.permissions.request({ permissions: ["tabGroups"] }).catch(() => false);
+    if (granted) await send({ type: "tabGroupsGranted" }).catch(() => {});
+    return load();
   }
   if (t.id === "sounds") return api.storage.local.set({ sounds: flip(t) });
   if (t.id === "showPill") return api.storage.local.set({ showPill: flip(t) });
