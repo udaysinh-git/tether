@@ -58,6 +58,8 @@ main { padding: 0 12px 12px; display: grid; gap: 12px; grid-template-columns: mi
 .bypass { display: flex; gap: 12px; align-items: center; padding: 10px 8px 2px; }
 .bypass .grow { flex: 1; }
 .bypass .on { color: var(--gold); }
+/* The switches that belong to bypass mode sit under it, set in from the edge. */
+.toggle-row.sub-row { padding: 4px 8px 4px 20px; }
 
 .pair { display: grid; gap: 10px; }
 .pair form { display: flex; gap: 8px; }

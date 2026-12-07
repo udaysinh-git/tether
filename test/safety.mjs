@@ -213,6 +213,52 @@ try {
   ok(!t.r.isError && (await pageState()) === "ordered", "turning off Ask before risky actions stops the questions");
   await sw.evaluate(() => chrome.storage.local.set({ askRisky: true }));
 
+  // ---- bypass mode: asks as usual until Skip approvals is on
+  await sw.evaluate(() => setBypass(true));
+  pending = call("click", { tab: handle, ref: sref('button "Delete account"') });
+  c = await asked(tabId);
+  ok(c && /Delete account/.test(c.action), "bypass mode alone still asks before a risky click");
+  await answer(tabId, false);
+  await pending;
+  await sw.evaluate(() => setBypassOptions({ skipAsk: true }));
+  await tab.evaluate(() => { document.getElementById("state").textContent = "cart"; });
+  t = await call("click", { tab: handle, ref: sref('button "Place order"') });
+  ok(!t.r.isError && (await pageState()) === "ordered", "Skip approvals in bypass mode lets a risky click through");
+  await sw.evaluate((h) => setSiteAsk(h, "all"), siteHost);
+  pending = call("click", { tab: handle, ref: more });
+  c = await asked(tabId);
+  ok(!!c, "a site set to ask before every action still asks with Skip approvals on");
+  await answer(tabId, true);
+  await pending;
+  await sw.evaluate((h) => setSiteAsk(h, "risky"), siteHost);
+  // Off with bypass mode, though the switch itself is remembered.
+  await sw.evaluate(() => setBypass(false));
+  await sw.evaluate((id) => share(id, "user"), tabId);
+  await wait(500);
+  pending = call("click", { tab: handle, ref: sref('button "Delete account"') });
+  c = await asked(tabId);
+  ok(!!c && (await sw.evaluate(() => state.skipAsk)), "Skip approvals does nothing once bypass mode is off");
+  await answer(tabId, false);
+  await pending;
+
+  // ---- Don't bring tabs to the front
+  const front = () => sw.evaluate(async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.id);
+  await sw.evaluate(async () => { await setBypassOptions({ skipAsk: false }); await chrome.storage.local.set({ quietTabs: true }); });
+  const before = await front();
+  t = await call("open_tab", { url: site + "/?quiet" });
+  const quietId = await sw.evaluate(async () => (await chrome.tabs.query({ url: "*://*/?quiet" }))[0]?.id);
+  ok(!t.r.isError && quietId != null && (await front()) === before, "with Don't bring tabs to the front, open_tab opens in the background");
+  await sw.evaluate(async (id) => { await chrome.tabs.update(id, { active: true }); }, quietId);
+  pending = call("click", { tab: handle, ref: sref('button "Delete account"') });
+  c = await asked(tabId);
+  await wait(400);
+  ok(!!c && (await front()) === quietId, "a question doesn't pull its tab to the front");
+  await answer(tabId, false);
+  await pending;
+  await sw.evaluate(async (id) => { await chrome.storage.local.set({ quietTabs: false }); await chrome.tabs.remove(id); }, quietId);
+  await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), tabId);
+  await wait(500);
+
   // ---- the popup answers too
   const popup = await ctx.newPage();
   await popup.goto(`chrome-extension://${extId}/popup/popup.html`);

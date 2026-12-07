@@ -194,7 +194,7 @@ Before the agent clicks a button that buys, pays, sends, posts, deletes or confi
 
 If you decline, the agent gets an error telling it not to retry. A tool call waits up to 45 seconds, because agents give up on longer calls; the question stays on screen for five minutes, and the agent's next identical call picks up your answer. The check reads button and form labels only, so it is predictable: cookie banners and a plain "Cancel" don't trigger it.
 
-Uploads always ask unless bypass mode is on or you chose **Always here** for the site (see [Uploads and drag and drop](#uploads-and-drag-and-drop)).
+Uploads always ask unless you chose **Always here** for the site or turned on **Skip approvals** in bypass mode (see [Uploads and drag and drop](#uploads-and-drag-and-drop)).
 
 Each site can be set from the popup to ask before risky actions (the default), before every action, or never. **Ask before risky actions** in settings turns the default off everywhere.
 
@@ -207,6 +207,8 @@ Each site can be set from the popup to ask before risky actions (the default), b
 ### Reading and acting
 
 `snapshot` gives the agent the page as an outline: headings, text and every control, each with a ref like `[e14]`. It acts by ref with `click`, `type`, `fill_form`, `select_option`, `press_key`, `hover`, `scroll`, `upload_file` and `drag`. Each action returns the page again: the whole outline after a navigation, and otherwise only the lines that changed, under the form or dialog they sit in. Refs stay valid while their element is on the page, so the agent keeps working from what it already has. On a long page that makes each step a few lines instead of a few hundred. Content inside cross-origin iframes (payment forms, embedded forms, widgets) is part of the outline, with refs like `[f12.e5]` that work in every tool. An inline SVG that names itself (a logo, a chart with a title) is one `img` line, its shapes and chart labels are left out, and links or clickable shapes inside it keep their own refs.
+
+`read_text` and `extract_table` take `tabs` (up to 12 handles, or `["all"]` for every shared tab) to read several pages in one call, each under its handle and title. `extract_table` reads the biggest table or list on each page.
 
 In Chromium, Tether uses the browser's debugger, so clicks and keystrokes arrive as real input, scripts run on pages with strict security policies, and the network log includes response bodies. Chromium shows a "started debugging this browser" bar while that is active. Firefox has no debugger API, so there clicks and typing are DOM events, which nearly every site accepts.
 
@@ -225,7 +227,7 @@ The agent uploads files from your computer without opening a file dialog. It poi
 
 If a button opens a menu first ("From computer", "From Drive"), the agent sees the menu and picks the item. It can give paths with `~`, `%USERPROFILE%`, a wildcard in the name, a whole folder, or `download:<id>` for something it just downloaded, and a wrong path comes back with files of a similar name. Keys, `.env` files, `~/.ssh`, Tether's own folder and browser profiles are never uploaded.
 
-Before an upload the status panel asks, naming the files, their size and the site: **Deny**, **Allow**, or **Always here** to stop asking on that site (the popup has an **Ask again** link to undo it). In bypass mode, or on a site set to never ask, uploads go through without a question.
+Before an upload the status panel asks, naming the files, their size and the site: **Deny**, **Allow**, or **Always here** to stop asking on that site (the popup has an **Ask again** link to undo it). On a site set to never ask, or with **Skip approvals** on in bypass mode, uploads go through without a question.
 
 In Chrome, files of up to 50 MB at a time travel from the host to the extension. Turning on **Allow access to file URLs** on Tether's Details page in `chrome://extensions` lets the browser read files from disk itself instead, which removes the limit and makes the page see the upload as real input. It is optional; uploads work without it.
 
@@ -238,7 +240,7 @@ Every alert, confirm box, prompt and "Leave site?" box that an agent's action op
 - Alerts get OK.
 - In Chrome and Edge, a confirm box or prompt stays open and the agent answers it with `answer_dialog` (OK or Cancel, and text for a prompt). While it is open, other calls on the tab say so instead of waiting.
 - In Firefox, and in Chromium with Real input off, the page needs its answer at once, so Tether answers Cancel during the action and tells the agent. The agent repeats the action with `dialog: "accept"` (and `dialog_text` for a prompt) to answer OK.
-- A confirm box that reads as deleting, paying or sending isn't accepted on the agent's word, unless you allowed the click that opened it, bypass mode is on, or the site is set to never ask. Otherwise the agent asks you to answer it yourself.
+- A confirm box that reads as deleting, paying or sending isn't accepted on the agent's word, unless you allowed the click that opened it, the site is set to never ask, or **Skip approvals** is on in bypass mode. Otherwise the agent asks you to answer it yourself.
 - Leaving a page with unsaved changes stays on the page and tells the agent; `navigate` with `leave: true` leaves anyway, in both browsers.
 - `run_js` code that opens a dialog is handled the same way, and `end_session` works while one is open.
 - In Firefox, a dialog the next page opens while it loads (a form posts and the page says "Saved") is answered and reported with the action that led there.
@@ -254,15 +256,17 @@ Every alert, confirm box, prompt and "Leave site?" box that an agent's action op
 
 `emulate` (Chrome and Edge, Real input on) makes a tab act like an iPhone, a Pixel, an iPad or a size you give, with touch, a phone's user agent and client hints (the iPad sends a Mac user agent with touch, as a real one does, and the Pixel reports the Chrome version of the browser you run), a slow or offline network, dark mode or another location. Clicks become taps, and screenshots and `click_at` work at the emulated size. The popup shows what a tab is emulating, and it ends with `reset` or the session. The time zone and language can't be changed: Chrome refuses those overrides to extensions ("only available to trusted clients"). A site still asks you before it reads the emulated location.
 
+`screenshot` with `devices` returns the page at each of those sizes in one call (iPhone 15, Pixel 8, iPad, laptop), and `full_page` takes the whole page down to 4,000 px. Only the size and touch change, so nothing reloads and the tab goes back to its own size afterwards. A site that serves phones a different page needs `emulate` and a reload.
+
 ### Tools that load when needed
 
-Tether has 62 tools, and an agent pays for every tool definition in its context whether it uses the tool or not. So an agent starts with the 25 it needs for most work: tabs and sessions, reading, acting, dialogs, tables, screenshots and `run_js`. The rest sit in six groups (devtools, media, watchers, customize, testing, sites) that it loads with `load_tools` when a task calls for one. The starting list is under half the size of the full one.
+Tether has 63 tools, and an agent pays for every tool definition in its context whether it uses the tool or not. So an agent starts with the 25 it needs for most work: tabs and sessions, reading, acting, dialogs, tables, screenshots and `run_js`. The rest sit in six groups (devtools, media, watchers, customize, testing, sites) that it loads with `load_tools` when a task calls for one. The starting list is under half the size of the full one.
 
 You don't set anything up for this. The agent sees a one-line description of each group, and Tether tells it when one becomes relevant: a change request you send loads the customize tools, and the first look at a site with saved flows says so. Clients that don't refresh their tool list mid-session reach loaded tools through `call_tool`. To give an agent everything up front anyway, start it as `tether --tools all` or set `TETHER_TOOLS=all`.
 
 ### Debugging a site
 
-`network_requests` lists every request since the tab was shared, `network_request` shows one with headers and both bodies, `console_messages` returns console output and uncaught errors, and `cookies` lists the page's cookies, including httpOnly ones.
+`network_requests` lists every request since the tab was shared, `network_request` shows one with headers and both bodies, `console_messages` returns console output and uncaught errors, and `cookies` lists the page's cookies, including httpOnly ones. `storage` lists what the site keeps in localStorage, sessionStorage and IndexedDB, reads one value or record in full, and sets or deletes one. It works in Firefox too, and a read-only tab can read storage but not change it.
 
 ### Media and downloads
 
@@ -273,6 +277,29 @@ After a click that downloads something, `wait_for_download` returns the file's p
 ### Bypass mode
 
 When a task needs tabs you already have open, the agent calls `request_bypass` with a reason and you allow or decline it in a prompt. You can also turn it on from the popup. While it's on, every tab is available and any tab the agent touches gets the badge and status panel. It turns off when you switch it off, press **Stop everything** or close the browser.
+
+While it's on, a **Skip approvals** switch appears under it. It stops the questions before risky actions, uploads and risky confirm boxes, and the prompts before an agent opens its own window or uses your current tab. A site you set to ask before every action still asks. The switch is off at first, is remembered, and does nothing while bypass mode is off. The prompt for `request_bypass` says when it is on.
+
+### Sites agents can't use
+
+**Sites agents can't use** in settings is a list of sites that stay closed whatever else is on: your bank, your email, your password manager. A tab on one of them is never listed, shared or acted on, in bypass mode and with Skip approvals too. Agents can't open, navigate to, fetch or download from one, a frame from one is left out of the outline, and a shared tab that lands on one leaves the session. A name covers the site and everything under it, so `example.com` also covers `mail.example.com`. The popup has **Keep agents off this site** for the page you're on.
+
+### Secrets
+
+Save a password or key in settings under a name, for one site. The agent passes `secret: "github-token"` to `type` or `fill_form` in place of the text, and Tether types the value. `list_tabs` shows the names saved for a tab's site.
+
+- The value goes from the extension into the field. It never reaches the Tether host or the agent.
+- A secret can only be typed into a field on its own site: the page, or a frame from that site.
+- The field shows dots afterwards, so a screenshot doesn't carry it.
+- Anything a call returns has the value replaced by `[secret name]`: the outline, page text, script results, network bodies, also where the value is JSON or URL encoded.
+
+A flow's `type` step takes `secret` in place of `value`, so a saved login flow holds the name and never the password.
+
+That last step is a filter on text. A script the agent runs on that page can still read the field and send the value somewhere in another form, as any script on the page can. Keep secrets for sites where you'd let the agent act anyway. Secrets are stored unencrypted in the browser's extension storage on this computer.
+
+### Working in the background
+
+**Don't bring tabs to the front** in settings opens the agent's tabs and its window behind what you're doing, with or without bypass mode. When the agent asks first or hands over to you, a notification replaces the jump to the tab, and clicking it takes you there. A screenshot or PDF that needs the tab on screen still brings it forward: in Firefox, and in Chrome and Edge with Real input off.
 
 ### Look, motion and sound
 
@@ -387,11 +414,11 @@ Ask for something like "tell me when this drops below 2,000" or "when the result
 | `answer_dialog` | Answer a confirm box, prompt or alert an action left open |
 | `extract_table` | A table or a list of similar items as Markdown, CSV or JSON; without a ref, what the page has |
 | `navigate`, `open_tab`, `close_tab` | Move around and manage tabs |
-| `screenshot`, `run_js` | An image of the tab; JavaScript in the page's own context |
+| `screenshot`, `run_js` | An image of the tab, or one per device size; JavaScript in the page's own context |
 | `click_at` | Click or drag at a point in the latest screenshot, for canvas apps |
 | `load_tools`, `call_tool` | Load one of the groups below; call a loaded tool by name |
 | `wait_for_user` | Hand the tab to you with a message and continue when you press Done |
-| `network_requests`, `network_request`, `console_messages`, `cookies` | Network log with bodies, console output, cookies |
+| `network_requests`, `network_request`, `console_messages`, `cookies`, `storage` | Network log with bodies, console output, cookies, page storage |
 | `list_media`, `save_media`, `video_frame` | Media and streams on the page, saved to disk; the current video frame |
 | `wait_for_download`, `download_file`, `list_downloads` | Files the site produces, with their paths |
 | `save_pdf` | The page as a PDF in Downloads |
@@ -406,14 +433,16 @@ Ask for something like "tell me when this drops below 2,000" or "when the result
 | `save_watcher`, `run_watcher`, `list_watchers`, `delete_watcher` | Scheduled checks that notify you |
 | `request_bypass` | Ask for access to every tab |
 
-Agents start with the tools from `list_tabs` down to `load_tools` in this table, plus `request_bypass`. The others load by group: devtools (network, console, cookies), media (media, downloads and PDFs), customize (requests, styles, scripts), testing (`emulate`), sites (recordings, notes, flows) and watchers.
+Agents start with the tools from `list_tabs` down to `load_tools` in this table, plus `request_bypass`. The others load by group: devtools (network, console, cookies, storage), media (media, downloads and PDFs), customize (requests, styles, scripts), testing (`emulate`), sites (recordings, notes, flows) and watchers.
 
 ## Settings
 
 Tether's settings page (popup, then **Settings**) has:
 
 - Connection: pairing key and port (Chromium only, and only if you paste a key instead of using the bridge).
-- Agent sessions: let agents ask to start a session; ask before an agent opens its own window; group the agent's tabs; ask before risky actions; show the agent's cursor; play sounds; show the status panel on pages.
+- Agent sessions: let agents ask to start a session; ask before an agent opens its own window; group the agent's tabs; don't bring tabs to the front; ask before risky actions; show the agent's cursor; play sounds; show the status panel on pages.
+- Sites agents can't use: the list of sites that stay closed to agents.
+- Secrets: passwords and keys an agent can type by name, each for one site.
 - Real input (Chromium): use the debugger for clicks, typing and network capture.
 - Recording: record what you type; sites recorded automatically.
 - Gallery: every style and script by site, with switches, Download, Publish and Delete.
@@ -438,7 +467,7 @@ The extension asks for broad permissions so pages can't stop the agent from doin
 | `debugger` (Chromium) | Real clicks and keys, scripts on strict-CSP pages, network bodies, console |
 | `webRequest` | Network log; in Firefox (with `webRequestFilterResponse`) also fetch/XHR bodies and lifting CSP on shared tabs |
 | `scripting`, `userScripts` | The outline and actions; saved scripts |
-| `cookies`, `downloads`, `notifications` | The cookies tool; download paths; watcher alerts |
+| `cookies`, `downloads`, `notifications` | The cookies tool; download paths; watcher alerts, and questions when tabs stay in the background |
 | `nativeMessaging` | The bridge the browser starts to reach the host, which is why no key has to be pasted |
 | `tabs`, `webNavigation`, `storage`, `alarms` | Tracking shared tabs and reconnecting after the browser suspends the extension |
 | `sidePanel` (Chromium) | The side panel (Firefox uses its sidebar, which needs no permission) |
@@ -527,7 +556,9 @@ The tests load the built extension into Playwright's Chromium, serve test pages,
 - In Chromium with Real input off, console output from the first moments of a page load can be missed. The debugger and Firefox both capture it.
 - Network and console logs start when a tab is shared and keep the last 400 entries per tab.
 - In Firefox an agent can't answer a dialog that opened outside its own action, and `save_pdf` either needs you to press Save or makes a PDF from screenshots. `emulate` is Chrome and Edge only.
-- Screenshots without the debugger, including all Firefox screenshots, bring the tab to the front first.
+- Screenshots without the debugger, including all Firefox screenshots, bring the tab to the front first, also with **Don't bring tabs to the front** on. `screenshot` with `devices` is Chrome and Edge only.
+- A secret's value is replaced by its name in what Tether returns, but a script the agent runs on that page can read the field. Secrets are stored unencrypted in the browser's extension storage.
+- The list of sites agents can't use goes by a page's address. A blocked site's content shown inside another site's page without a frame of its own (an embed that page fetched itself) is still part of that page.
 - Imported userscripts: `@require` and `@resource` aren't loaded, `GM_xmlhttpRequest` uses the page's `fetch` and so is subject to CORS, and `GM_setValue` values are stored per site.
 - Imported UserCSS that uses `@var` settings or a preprocessor isn't supported.
 - Tab-mode watchers load the URL directly, so pages that only work when reached by clicking through a single-page app can show an error page; point the watcher at a URL that loads on its own.

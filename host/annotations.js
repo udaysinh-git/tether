@@ -56,6 +56,7 @@ export const ANNOTATIONS = {
   network_request: read("Show a network request"),
   console_messages: write("Read console messages", { idempotent: true }),
   cookies: read("List cookies"),
+  storage: write("Read or change page storage", { idempotent: true }),
 
   // media and downloads
   list_media: read("List media on the page", true),
@@ -113,8 +114,8 @@ export const GROUPS = {
     tools: ["list_tabs", "open_tab", "close_tab", "navigate", "start_session", "end_session", "request_bypass", "wait_for_user", "snapshot", "read_text", "wait_for", "screenshot", "click", "hover", "type", "fill_form", "select_option", "press_key", "scroll", "run_js", "upload_file", "drag", "click_at", "answer_dialog", "extract_table"],
   },
   devtools: {
-    about: "the network log with request and response bodies, console output and errors, cookies",
-    tools: ["network_requests", "network_request", "console_messages", "cookies"],
+    about: "the network log with request and response bodies, console output and errors, cookies, localStorage, sessionStorage and IndexedDB",
+    tools: ["network_requests", "network_request", "console_messages", "cookies", "storage"],
   },
   media: {
     about: "list and save images, video, audio and streams, grab a video frame, wait for and list downloads, save the page as a PDF",

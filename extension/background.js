@@ -27,6 +27,9 @@ const state = {
   console: new Map(), // tabId -> [entries]
   userScripts: "unknown",
   bypass: false, // user-approved access to every tab, for this browser session
+  skipAsk: false, // the user's choice for bypass mode: no questions before risky actions and uploads
+  blocked: [], // site names agents can never use, whatever else is on
+  secrets: {}, // name -> { value, site }: typed for an agent that never sees the value
   standby: false, // connected and waiting for an agent to ask for a session
   agentWindows: new Set(), // windows opened for an agent; their tabs are shared
   paused: new Map(), // tabId -> { by: "user" | "agent", agent, message, since }
@@ -59,6 +62,17 @@ const ready = init();
 async function init() {
   for (const [id, v] of await restore("shared")) state.shared.set(id, v);
   state.bypass = !!(await api.storage.session.get("bypass")).bypass;
+  // A pause outlives a restart of this background script: without it the page
+  // would still say Paused while agents were free to act again.
+  for (const [id, v] of Object.entries((await api.storage.session.get("paused")).paused || {})) {
+    if (state.shared.has(Number(id))) state.paused.set(Number(id), v);
+  }
+  state.skipAsk = !!(await api.storage.local.get("bypassSkipAsk")).bypassSkipAsk;
+  {
+    const o = await api.storage.local.get(["blockedSites", "secrets"]);
+    state.blocked = o.blockedSites || [];
+    state.secrets = o.secrets || {};
+  }
   state.feed = (await api.storage.session.get("feed")).feed || [];
   const local = await api.storage.local.get(["scripts", "styles", "disabledStyles", "disabledScripts", "autoRecord", "recordValues", "recQueue", "pendingRequests", "requests"]);
   state.disabledScripts = new Set(local.disabledScripts || []);
@@ -79,6 +93,7 @@ async function init() {
     // content script replaces it straight away.
     ensureContent(id).then(() => toContent(id, { cmd: "agents" }, false)).catch(() => {});
   }
+  restoreEmulation().catch(() => {});
   const wins = (await api.storage.session.get("agentWindows")).agentWindows ?? (await api.storage.local.get("keep_agentWindows")).keep_agentWindows ?? [];
   for (const w of wins) {
     try { await api.windows.get(w); state.agentWindows.add(w); } catch {}
@@ -93,6 +108,111 @@ async function init() {
 // Nothing is visible to it until the user approves.
 const active = () => state.shared.size > 0 || state.bypass || state.recording.size > 0 || state.recQueue.length > 0 || state.pendingRequests.length > 0 || state.standby;
 const allowed = (tabId) => state.shared.has(tabId) || state.bypass;
+// "Skip approvals" under bypass mode: kept between sessions, and only counts
+// while bypass mode is on.
+const skippingAsk = () => state.bypass && state.skipAsk;
+// A tab that is shared only because bypass mode is on.
+const viaBypass = (v) => v?.by === "bypass" || v?.via === "bypass";
+// "Don't bring tabs to the front" in settings.
+const keepingQuiet = async () => !!(await api.storage.local.get("quietTabs")).quietTabs;
+
+// ---------------------------------------------------------------- sites agents can't use
+// The user's list in settings. It holds in bypass mode and with approvals
+// skipped: a tab on one of these sites is never listed, shared or acted on,
+// and no call opens, fetches or downloads from one. A name covers the site
+// and everything under it: example.com also means mail.example.com.
+const siteName = (url) => { try { return new URL(url).hostname.toLowerCase(); } catch { return ""; } };
+const onSite = (name, site) => !!name && !!site && (name === site || name.endsWith("." + site));
+const blockedSite = (url) => { const n = siteName(url); return state.blocked.find((s) => onSite(n, s)) || ""; };
+const blockedNote = (site) => `The user keeps agents off ${site}. Don't look for another way in; ask them in chat if the task needs it.`;
+// What the user typed, as a site name: no scheme, path, port, "www." or "*.".
+function cleanSite(text) {
+  let s = String(text || "").trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/^\*\./, "").replace(/[/?#].*$/, "");
+  if (!s.startsWith("[")) s = s.replace(/:\d+$/, "");
+  return s.replace(/^www\./, "");
+}
+
+async function setBlocked(site, on) {
+  site = cleanSite(site);
+  if (!site) throw new Error("Type a site name, like example.com.");
+  state.blocked = state.blocked.filter((s) => s !== site);
+  if (on) state.blocked.push(site);
+  state.blocked.sort();
+  await api.storage.local.set({ blockedSites: state.blocked });
+  if (on) await dropBlocked();
+  await pushTabsNow();
+  broadcast();
+  return site;
+}
+
+// Stops sharing every tab that is on a blocked site now.
+async function dropBlocked() {
+  for (const id of [...state.shared.keys()]) {
+    const t = await api.tabs.get(id).catch(() => null);
+    if (t && blockedSite(t.url)) await unshare(id);
+  }
+}
+
+// ---------------------------------------------------------------- secrets
+// A password or key the user saved under a name, for one site. An agent
+// types it by name (type and fill_form take secret); the value goes from here
+// into the field and never to the host. Whatever a call returns has the value
+// replaced by its name, so reading the page back doesn't hand it over.
+async function saveSecret({ name, value, site }) {
+  name = String(name || "").trim();
+  site = cleanSite(site);
+  if (!/^[\w.-]{1,60}$/.test(name)) throw new Error("Use a short name of letters, digits, dots, dashes or underscores.");
+  if (!site) throw new Error("Say which site it is for, like github.com.");
+  if (!value && !state.secrets[name]) throw new Error("Type the value.");
+  state.secrets = { ...state.secrets, [name]: { value: value || state.secrets[name].value, site } };
+  await api.storage.local.set({ secrets: state.secrets });
+  pushTabs();
+  broadcast();
+}
+
+async function deleteSecret(name) {
+  const { [name]: gone, ...rest } = state.secrets;
+  state.secrets = rest;
+  await api.storage.local.set({ secrets: state.secrets });
+  pushTabs();
+  broadcast();
+}
+
+const secretsFor = (url) => Object.entries(state.secrets).filter(([, v]) => onSite(siteName(url), v.site)).map(([k]) => k);
+
+// The value of a secret for a field in this tab, or an error the agent can act on.
+async function secretValue(tabId, name, ref) {
+  const tab = await api.tabs.get(tabId);
+  const s = state.secrets[name];
+  if (!s) {
+    const here = secretsFor(tab.url);
+    throw new Error(`No secret called “${name}”. ${here.length ? `Saved for this site: ${here.join(", ")}.` : "The user has saved none for this site; they add them in Tether's settings."}`);
+  }
+  // What counts is the site the field itself is on: the page, or the frame
+  // it sits in (a payment form from another site can't be read by the page).
+  const fr = splitRef(ref);
+  if (fr.frameId) {
+    const f = await api.webNavigation.getFrame({ tabId, frameId: fr.frameId }).catch(() => null);
+    if (!f || !onSite(siteName(f.url), s.site)) throw new Error(`That field is in a frame from ${siteName(f?.url) || "another site"}, and the secret “${name}” is for ${s.site} only.`);
+  } else if (!onSite(siteName(tab.url), s.site)) throw new Error(`The secret “${name}” is for ${s.site} only, and this tab is on ${siteName(tab.url) || "another page"}.`);
+  typedSecrets.set(`${name}`, s.value);
+  return s.value;
+}
+
+// Replaces every saved value in a result with its name, also where a page
+// or request has it JSON- or URL-encoded.
+const typedSecrets = new Map(); // name -> value typed since this script started: still hidden after it is deleted or changed
+function redact(v) {
+  const list = [];
+  for (const [name, s] of [...Object.entries(state.secrets), ...[...typedSecrets].map(([n, value]) => [n, { value }])]) {
+    if (!s.value || s.value.length < 4) continue;
+    for (const form of new Set([s.value, JSON.stringify(s.value).slice(1, -1), encodeURIComponent(s.value)])) list.push([form, `[secret ${name}]`]);
+  }
+  if (!list.length) return v;
+  const fix = (s) => { for (const [from, to] of list) if (s.includes(from)) s = s.split(from).join(to); return s; };
+  const walk = (x) => (typeof x === "string" ? fix(x) : Array.isArray(x) ? x.map(walk) : x && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, y]) => [k, walk(y)])) : x);
+  return walk(v);
+}
 
 async function settings() {
   const s = await api.storage.local.get(["key", "port", "trusted", "standby", "askWindow", "native"]);
@@ -182,7 +302,16 @@ class NativeSocket {
   }
 }
 
+// One at a time: sharing a tab while the background starts used to open two
+// sockets, and the host then dropped one of them.
+let connecting = false;
 async function connect() {
+  if (connecting) return;
+  connecting = true;
+  try { await connectNow(); } finally { connecting = false; }
+}
+
+async function connectNow() {
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   clearTimeout(retryTimer);
   const { key, port, native: USE_NATIVE } = await settings();
@@ -315,9 +444,9 @@ async function onHostMessage(sock, raw) {
     case "call": {
       let result, error;
       try {
-        result = await handleCall(msg.method, msg.params || {});
+        result = redact(await handleCall(msg.method, msg.params || {}));
       } catch (e) {
-        error = pageGone(e) ? "The page navigated while Tether was using it. Call snapshot to read the new page." : e?.message || String(e);
+        error = redact(pageGone(e) ? "The page navigated while Tether was using it. Call snapshot to read the new page." : e?.message || String(e));
       }
       if (sock.readyState === 1) sock.send(JSON.stringify({ type: "result", id: msg.id, result, error }));
       break;
@@ -331,6 +460,7 @@ async function share(tabId, by = "user", mode = "full") {
   if (state.shared.has(tabId)) return setMode(tabId, mode);
   const tab = await api.tabs.get(tabId);
   if (!shareable(tab.url)) throw new Error("Browser pages can't be shared.");
+  if (blockedSite(tab.url)) throw new Error(`${blockedSite(tab.url)} is on your list of sites agents can't use.`);
   state.shared.set(tabId, { by, since: Date.now(), mode: mode === "read" ? "read" : "full" });
   await persist();
   if (by === "user") pushFeed(tabId, "You", mode === "read" ? "shared this tab, read only" : "shared this tab", "user");
@@ -382,12 +512,32 @@ async function setBypass(on) {
   state.bypass = !!on;
   await api.storage.session.set({ bypass: state.bypass });
   if (!on) {
-    for (const [id, v] of [...state.shared]) if (v.by === "bypass") await unshare(id);
+    // Tabs that joined through bypass mode, and the tabs those opened.
+    for (const [id, v] of [...state.shared]) if (v.by === "bypass" || v.via === "bypass") await unshare(id);
   }
   await pushTabsNow();
   if (active()) connect();
   else disconnect();
   broadcast();
+}
+
+async function setBypassOptions({ skipAsk }) {
+  if (skipAsk != null) state.skipAsk = !!skipAsk;
+  await api.storage.local.set({ bypassSkipAsk: state.skipAsk });
+  broadcast();
+}
+
+// Brings a tab in front of the user, for a question or a handover. With
+// "Don't bring tabs to the front" on, a notification does it when clicked.
+async function showTab(tabId, title, message) {
+  if (await keepingQuiet()) {
+    const tab = await api.tabs.get(tabId).catch(() => null);
+    if (tab?.active && (await api.windows.get(tab.windowId).catch(() => null))?.focused) return;
+    await notify({ title, message, tabId, silent: true }).catch(() => {});
+    return;
+  }
+  const t = await api.tabs.update(tabId, { active: true }).catch(() => null);
+  if (t) api.windows.update(t.windowId, { focused: true }).catch(() => {});
 }
 
 // Asks the user in a small window. kind: bypass | window | current.
@@ -426,7 +576,7 @@ async function askUser(kind, agent, reason, detail = "") {
 
 async function requestBypass(agent, reason) {
   if (state.bypass) return { granted: true, note: "Bypass mode is already on." };
-  const granted = await askUser("bypass", agent, reason);
+  const granted = await askUser("bypass", agent, reason, state.skipAsk ? "skip" : "");
   if (granted) await setBypass(true);
   return { granted, note: granted ? "The user turned on bypass mode. Every tab is now available." : "The user declined. Only shared tabs are available." };
 }
@@ -512,10 +662,13 @@ async function downloadUrl({ url, filename }) {
 // (a CAPTCHA, a 2FA code, a login) with wait_for_user and continue on Done.
 
 const pauseWaiters = new Map(); // tabId -> [resolve]
-const READ_ONLY = new Set(["snapshot", "readText", "tables", "savePdf", "network", "networkDetail", "console", "cookies", "waitUser", "listMedia", "mediaInfo", "mediaRead", "videoFrame", "downloads", "find"]);
+const READ_ONLY = new Set(["snapshot", "readText", "tables", "storage", "savePdf", "network", "networkDetail", "console", "cookies", "waitUser", "listMedia", "mediaInfo", "mediaRead", "videoFrame", "downloads", "find"]);
+
+const persistPaused = () => api.storage.session.set({ paused: Object.fromEntries(state.paused) }).catch(() => {});
 
 function pauseTab(tabId, info) {
   state.paused.set(tabId, { ...info, since: Date.now() });
+  persistPaused();
   if (info.by === "user") pushFeed(tabId, "You", "paused this tab", "user");
   else pushFeed(tabId, info.agent, `asked you: ${info.message || "take over this tab"}`, "ask");
   toContent(tabId, { cmd: "paused", paused: state.paused.get(tabId) }, false).catch(() => {});
@@ -525,6 +678,7 @@ function pauseTab(tabId, info) {
 function resumeTab(tabId, resumed = true) {
   const was = state.paused.get(tabId);
   state.paused.delete(tabId);
+  persistPaused();
   if (was && resumed) pushFeed(tabId, "You", was.by === "agent" ? "pressed Done" : "resumed this tab", "user");
   for (const r of pauseWaiters.get(tabId) || []) r(resumed);
   pauseWaiters.delete(tabId);
@@ -536,11 +690,13 @@ async function waitUser(tabId, { agent, message, timeout = 300000, keep = false 
   // A dialog the page showed outside an agent's action, which only the user
   // can answer (Firefox): this also returns once they close it.
   const box = openDialogs.get(tabId)?.userOnly ? openDialogs.get(tabId) : null;
+  // A tab the user paused stays theirs: a message from the agent would turn
+  // it into the agent's own pause, which ends when this call times out.
+  if (message && state.paused.get(tabId)?.by === "user") message = "";
   if (message) {
     pauseTab(tabId, { by: "agent", agent, message });
     ring("beacon");
-    const t = await api.tabs.update(tabId, { active: true }).catch(() => null);
-    if (t) api.windows.update(t.windowId, { focused: true }).catch(() => {});
+    await showTab(tabId, `${agent || "Your agent"} needs you`, message);
   } else if (!state.paused.has(tabId) && !box) {
     return { resumed: true, note: "The tab isn't paused." };
   }
@@ -573,11 +729,11 @@ async function waitUser(tabId, { agent, message, timeout = 300000, keep = false 
 
 // ---------------------------------------------------------------- read only + asking first
 // Actions that change a page. A read-only tab refuses them all.
-const ACTING = new Set(["emulate", "click", "clickAt", "hover", "type", "fill", "select", "press", "upload", "drag", "runJs", "runItem", "previewCss", "navigate", "closeTab", "styleShots"]);
+const ACTING = new Set(["storageSet", "emulate", "click", "clickAt", "hover", "type", "fill", "select", "press", "upload", "drag", "runJs", "runItem", "previewCss", "navigate", "closeTab", "styleShots"]);
 // Actions the user can be asked to allow first. Risky ones (a button that
 // buys, sends, posts or deletes; Enter in such a form) ask by default; a site
 // set to "every action" asks for all of these, and "never" trusts the site.
-const ASKABLE = new Set(["click", "clickAt", "type", "fill", "select", "press", "upload", "drag", "runJs", "runItem", "navigate", "closeTab"]);
+const ASKABLE = new Set(["click", "clickAt", "type", "fill", "select", "press", "upload", "drag", "runJs", "runItem", "navigate", "closeTab", "storageSet"]);
 // MCP clients give up on a tool call after about a minute (Codex's default is
 // 60 s), so one call waits at most WAIT_MS. The question stays on screen for
 // QUESTION_MS; calling the same action again picks it back up, and an answer
@@ -593,6 +749,13 @@ const READ_ONLY_NOTE = "The user shared this tab read only. You can read it (sna
 async function siteAsk(host) {
   const { siteAsk: map = {}, askRisky } = await api.storage.local.get(["siteAsk", "askRisky"]);
   return map[host] || (askRisky === false ? "never" : "risky");
+}
+
+// What applies right now: bypass mode with "Skip approvals" on asks nothing,
+// except on a site the user set to ask before every action.
+async function askMode(host) {
+  const mode = await siteAsk(host);
+  return skippingAsk() && mode !== "all" ? "never" : mode;
 }
 
 // Sites where the user chose "Always allow uploads here".
@@ -636,6 +799,7 @@ function describeAction(method, p, what) {
     case "runItem": return "run a saved script on this page";
     case "navigate": return p.url ? `go to ${shortUrl(p.url)}` : p.action === "reload" || !p.action ? "reload the page" : `go ${p.action}`;
     case "closeTab": return "close this tab";
+    case "storageSet": return `${p.remove ? "delete" : "change"} “${p.key ?? p.store ?? "a value"}” in this site's saved data`;
   }
   return method;
 }
@@ -644,11 +808,11 @@ async function gate(tabId, method, p) {
   const open = state.confirming.get(tabId);
   const tab = await api.tabs.get(tabId).catch(() => null);
   const host = hostOf(tab?.url || "");
-  const mode = await siteAsk(host);
-  // Sending a file from this computer to a website always asks, unless bypass
-  // mode is on or the user allowed uploads on this site (or never asks here).
+  const mode = await askMode(host);
+  // Sending a file from this computer to a website always asks, unless the
+  // user allowed uploads on this site, never asks here, or skips approvals.
   if (method === "upload") {
-    if (state.bypass || mode === "never" || (await uploadsAllowed(host))) {
+    if (mode === "never" || (await uploadsAllowed(host))) {
       if (open) throw new Error(STILL_DECIDING);
       return;
     }
@@ -711,8 +875,7 @@ async function confirmAction(tabId, agent, action, reason, waitMs, extra = {}) {
     pushFeed(tabId, c.agent, `asked to ${action}`, "ask");
     toContent(tabId, { cmd: "confirm", confirm: publicConfirm(c) }, false).catch(() => {});
     ring("hail");
-    const t = await api.tabs.update(tabId, { active: true }).catch(() => null);
-    if (t) api.windows.update(t.windowId, { focused: true }).catch(() => {});
+    await showTab(tabId, `${c.agent} is asking first`, `It wants to ${action}. Click to answer.`);
     broadcast();
   }
   const allow = await new Promise((resolve) => {
@@ -767,7 +930,7 @@ function expireConfirm(tabId, id) {
 const FEED_MAX = 200;
 // Tools whose finished result (from the page) is a better line than the host's summary.
 const FEED_FROM_RESULT = new Set(["answer_dialog", "click", "click_at", "hover", "type", "fill_form", "select_option", "press_key", "scroll", "upload_file", "drag", "navigate"]);
-const FEED_METHODS = new Set(["click", "clickAt", "hover", "type", "fill", "select", "press", "scroll", "upload", "drag", "navigate"]);
+const FEED_METHODS = new Set(["click", "clickAt", "hover", "type", "fill", "select", "press", "scroll", "upload", "drag", "navigate", "storageSet"]);
 let feedTimer;
 
 function pushFeed(tabId, agent, text, kind = "act") {
@@ -881,19 +1044,22 @@ async function startSession({ agent, reason, url, mode = "window" }) {
     if (!tab) throw new Error("The user has no browser tab in front.");
     if (!shareable(tab.url)) throw new Error("The user's current tab is a browser page and can't be shared. Use mode=window instead.");
     if (!state.shared.has(tab.id)) {
-      const ok = await askUser("current", agent, reason, tab.title || tab.url);
+      // Bypass mode already covers this tab, so skipping approvals skips this one too.
+      const ok = skippingAsk() || (await askUser("current", agent, reason, tab.title || tab.url));
       if (!ok) return { granted: false, note: "The user declined to share their current tab." };
-      await share(tab.id, "user");
+      await share(tab.id, skippingAsk() ? "bypass" : "user");
     }
     await waitForLoad(tab.id).catch(() => {});
     return { granted: true, tabId: tab.id, windowId: tab.windowId, note: `Using the user's tab: ${tab.title || tab.url}` };
   }
 
-  if (s.askWindow) {
+  if (s.askWindow && !skippingAsk()) {
     const ok = await askUser("window", agent, reason, url || "");
     if (!ok) return { granted: false, note: "The user declined. Ask them to share a tab instead, or try again later." };
   }
-  const win = await api.windows.create({ url: url || "about:blank", focused: true, type: "normal", width: 1280, height: 860 });
+  const make = (focused) => api.windows.create({ url: url || "about:blank", focused, type: "normal", width: 1280, height: 860 });
+  // Some browsers refuse a window that opens behind the others.
+  const win = (await keepingQuiet()) ? await make(false).catch(() => make(true)) : await make(true);
   state.agentWindows.add(win.id);
   await persistWindows();
   // Zen and some other forks put pinned or "essential" tabs into every new
@@ -915,7 +1081,10 @@ async function startSession({ agent, reason, url, mode = "window" }) {
 }
 
 async function endSession({ windowId, tabId }) {
-  const wins = windowId != null ? [windowId] : [...state.agentWindows];
+  // Only windows Tether opened for an agent, and none of them when the call
+  // is about one tab.
+  if (windowId != null && !state.agentWindows.has(windowId)) throw new Error(`Window ${windowId} isn't one start_session opened for you.`);
+  const wins = windowId != null ? [windowId] : tabId != null ? [] : [...state.agentWindows];
   for (const w of wins) {
     state.agentWindows.delete(w);
     await api.windows.remove(w).catch(() => {});
@@ -990,12 +1159,14 @@ async function tabList() {
   for (const [id, v] of state.shared) {
     try {
       const t = await api.tabs.get(id);
-      out.push({ id, title: t.title, url: t.url, active: t.active, windowId: t.windowId, by: v.by, shared: true, readOnly: v.mode === "read", favIconUrl: t.favIconUrl });
+      if (blockedSite(t.url)) continue;
+      const secrets = secretsFor(t.url);
+      out.push({ id, title: t.title, url: t.url, active: t.active, windowId: t.windowId, by: v.by, shared: true, readOnly: v.mode === "read", favIconUrl: t.favIconUrl, ...(secrets.length ? { secrets } : {}) });
     } catch {}
   }
   if (state.bypass) {
     for (const t of await api.tabs.query({})) {
-      if (state.shared.has(t.id) || !shareable(t.url)) continue;
+      if (state.shared.has(t.id) || !shareable(t.url) || blockedSite(t.url)) continue;
       out.push({ id: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId, shared: false, favIconUrl: t.favIconUrl });
     }
   }
@@ -1018,8 +1189,10 @@ async function pushTabsNow() {
 api.webNavigation.onCreatedNavigationTarget.addListener(async (d) => {
   await ready;
   if (!state.shared.has(d.sourceTabId) || state.shared.has(d.tabId)) return;
-  // A read-only tab's children are read only too.
-  state.shared.set(d.tabId, { by: "opener", since: Date.now(), mode: state.shared.get(d.sourceTabId).mode || "full" });
+  // A read-only tab's children are read only too, and a child of a tab that
+  // is only here through bypass mode leaves with it.
+  const src = state.shared.get(d.sourceTabId);
+  state.shared.set(d.tabId, { by: "opener", since: Date.now(), mode: src.mode || "full", ...(viaBypass(src) ? { via: "bypass" } : {}) });
   await persist();
   setBadge(d.tabId, true);
   attachCdp(d.tabId);
@@ -1047,7 +1220,8 @@ api.tabs.onRemoved.addListener(async (tabId) => {
   state.preview.delete(tabId);
   state.recPaused.delete(tabId);
   if (openDialogs.get(tabId)?.userOnly) pageDialogSeen(tabId, { open: false });
-  for (const m of [lastAct, acting, dialogLater, dialogWaiters, commitWaiters, openDialogs, emulating]) m.delete(tabId);
+  if (emulating.has(tabId)) { emulating.delete(tabId); persistEmulating(); }
+  for (const m of [lastAct, acting, dialogLater, dialogWaiters, commitWaiters, openDialogs]) m.delete(tabId);
   if (state.recording.has(tabId)) {
     state.recording.delete(tabId);
     persistRec();
@@ -1065,9 +1239,30 @@ api.tabs.onUpdated.addListener(async (tabId, info, tab) => {
     return;
   }
   if (info.url && !shareable(info.url) && info.url !== "about:blank") return unshare(tabId);
+  // A shared tab that lands on a site the user keeps agents off leaves the session.
+  if (info.url && blockedSite(info.url)) return unshare(tabId);
   setBadge(tabId, true);
   if (info.status === "complete") ensureContent(tabId).catch(() => {});
   if (info.status || info.title || info.url) pushTabs();
+});
+
+// The browser can swap a tab for a new one with another id (a discarded tab
+// coming back, a prerendered page taking over). Sharing follows the tab.
+api.tabs.onReplaced?.addListener(async (added, removed) => {
+  await ready;
+  const v = state.shared.get(removed);
+  if (!v) return;
+  state.shared.delete(removed);
+  state.cdp.delete(removed);
+  const t = await api.tabs.get(added).catch(() => null);
+  if (!t || blockedSite(t.url)) { await persist(); pushTabs(); return broadcast(); }
+  state.shared.set(added, v);
+  if (state.paused.has(removed)) { state.paused.set(added, state.paused.get(removed)); state.paused.delete(removed); persistPaused(); }
+  await persist();
+  setBadge(added, true);
+  attachCdp(added);
+  pushTabs();
+  broadcast();
 });
 
 api.tabs.onActivated.addListener(async () => {
@@ -1284,10 +1479,12 @@ async function videoFrameFor(tabId, ref) {
 
 state.watchers = [];
 const notifyUrls = new Map();
+const notifyTabs = new Map(); // notification id -> the tab a click on it shows
 
 // Fetched by the extension so the user's cookies for the site are sent.
 async function watchFetch({ url }) {
   const r = await fetch(url, { credentials: "include", redirect: "follow", cache: "no-store" });
+  if (blockedSite(r.url)) throw new Error(blockedNote(blockedSite(r.url)));
   let text = await r.text();
   if (text.length > 2_000_000) text = text.slice(0, 2_000_000);
   return { status: r.status, url: r.url, text, contentType: r.headers.get("content-type") || "" };
@@ -1308,18 +1505,25 @@ async function watchTab({ url, code, waitMs = 1500 }) {
   }
 }
 
-async function notify({ title, message, url }) {
+async function notify({ title, message, url, tabId, silent }) {
   if (!api.notifications) return { ok: false };
   const id = "tether-" + Date.now();
   if (url) notifyUrls.set(id, url);
-  ring("perk");
+  if (tabId != null) notifyTabs.set(id, tabId);
+  if (!silent) ring("perk");
   await api.notifications.create(id, { type: "basic", iconUrl: api.runtime.getURL("icons/icon128.png"), title: String(title || "Tether"), message: String(message || "") });
   return { ok: true };
 }
 
-api.notifications?.onClicked.addListener((id) => {
+api.notifications?.onClicked.addListener(async (id) => {
   const url = notifyUrls.get(id);
   if (url) api.tabs.create({ url });
+  const tabId = notifyTabs.get(id);
+  notifyTabs.delete(id);
+  if (tabId != null) {
+    const t = await api.tabs.update(tabId, { active: true }).catch(() => null);
+    if (t) api.windows.update(t.windowId, { focused: true }).catch(() => {});
+  }
   api.notifications.clear(id);
 });
 
@@ -1524,6 +1728,12 @@ async function waitAcross(tabId, p) {
 }
 
 async function toContent(tabId, msg, inject = true, frameId = 0) {
+  // A frame from a site the user keeps agents off is closed to them, whatever
+  // page it sits in. (The page itself is checked before any call gets here.)
+  if (frameId && state.blocked.length) {
+    const site = blockedSite((await api.webNavigation.getFrame({ tabId, frameId }).catch(() => null))?.url || "");
+    if (site) throw new Error(blockedNote(site));
+  }
   if (inject) await ensureContent(tabId, frameId);
   const res = await api.tabs.sendMessage(tabId, { ...msg, agents: state.agents }, { frameId });
   if (res?.error) throw new Error(res.error);
@@ -1537,8 +1747,10 @@ async function toContent(tabId, msg, inject = true, frameId = 0) {
 async function prepareFrames(tabId) {
   let frames = [];
   try { frames = await api.webNavigation.getAllFrames({ tabId }); } catch {}
-  const children = (frames || []).filter((f) => f.frameId !== 0 && /^https?:/.test(f.url));
-  if (!children.length) return frames || [];
+  // A frame from a site the user keeps agents off stays closed to them.
+  frames = (frames || []).filter((f) => f.frameId === 0 || !blockedSite(f.url));
+  const children = frames.filter((f) => f.frameId !== 0 && /^https?:/.test(f.url));
+  if (!children.length) return frames;
   await api.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["content.js"] }).catch(() => {});
   await Promise.all(children.map((f) => api.tabs.sendMessage(tabId, { cmd: "frameHello", frameId: f.frameId }, { frameId: f.frameId }).catch(() => {})));
   await sleep(120);
@@ -1563,8 +1775,8 @@ async function stitch(tabId, text, depth = 0) {
       body = body.replace(/\[(e\d+)\]/g, `[f${id}.$1]`);
       body = await stitch(tabId, body, depth + 1);
       out.push(...body.split("\n").filter(Boolean).map((l) => pad + l));
-    } catch {
-      out.push(`${pad}(this frame could not be read)`);
+    } catch (e) {
+      out.push(`${pad}(${/keeps agents off/.test(e?.message) ? "the user keeps agents off this frame's site" : "this frame could not be read"})`);
     }
   }
   return out.join("\n");
@@ -1666,7 +1878,19 @@ function consoleHook() {
 
 // ---------------------------------------------------------------- debugger (Chromium)
 
-async function attachCdp(tabId) {
+// One attach per tab at a time. Two at once (a new tab's own event and the
+// call that opened it) used to end with the second one failing and clearing
+// the mark of the first, which left the debugger on the tab with Tether
+// thinking it was off.
+const attaching = new Map(); // tabId -> promise
+function attachCdp(tabId) {
+  if (attaching.has(tabId)) return attaching.get(tabId);
+  const p = attachCdpNow(tabId).finally(() => attaching.delete(tabId));
+  attaching.set(tabId, p);
+  return p;
+}
+
+async function attachCdpNow(tabId) {
   if (!HAS_CDP || state.cdp.has(tabId) || state.cdpRefused.has(tabId)) return;
   if (!(await settings()).trusted) return;
   try {
@@ -1677,7 +1901,8 @@ async function attachCdp(tabId) {
     await cdp(tabId, "Log.enable");
     await cdp(tabId, "Page.enable");
   } catch (e) {
-    state.cdp.delete(tabId);
+    // Attached but not set up: let go, so the tab isn't left with a debugger nobody uses.
+    if (state.cdp.delete(tabId)) api.debugger.detach({ tabId }).catch(() => {});
   }
 }
 
@@ -1686,7 +1911,7 @@ async function attachCdp(tabId) {
 function detachCdp(tabId) {
   if (openDialogs.get(tabId)?.userOnly) pageDialogSeen(tabId, { open: false });
   openDialogs.delete(tabId);
-  if (emulating.delete(tabId)) broadcast();
+  if (emulating.delete(tabId)) { persistEmulating(); broadcast(); }
   if (!state.cdp.has(tabId)) return;
   state.cdp.delete(tabId);
   api.debugger.detach({ tabId }).catch(() => {});
@@ -1701,7 +1926,7 @@ if (HAS_CDP) {
     if (src.tabId == null) return;
     state.cdp.delete(src.tabId);
     openDialogs.delete(src.tabId);
-    if (emulating.delete(src.tabId)) broadcast();
+    if (emulating.delete(src.tabId)) { persistEmulating(); broadcast(); }
     // The user pressed Cancel on the "started debugging" bar: respect it for this tab.
     if (reason === "canceled_by_user") state.cdpRefused.add(src.tabId);
   });
@@ -1907,6 +2132,11 @@ function headerObj(list = []) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function requireShared(tabId) {
+  const site = blockedSite((await api.tabs.get(tabId).catch(() => null))?.url || "");
+  if (site) {
+    if (state.shared.has(tabId)) await unshare(tabId);
+    throw new Error(blockedNote(site));
+  }
   if (state.shared.has(tabId)) return;
   if (!state.bypass) throw new Error("That tab is not shared. Ask the user to share it, or call request_bypass.");
   await share(tabId, "bypass"); // bypass mode: the tab joins the session the first time it is used
@@ -1934,6 +2164,7 @@ async function settle(tabId) {
 async function handleCall(method, p) {
   await ready;
   const tabId = p.tabId;
+  if (URL_METHODS.has(method) && p.url && blockedSite(p.url)) throw new Error(blockedNote(blockedSite(p.url)));
   if (tabId != null && method !== "openTab") await requireShared(tabId);
   if (tabId != null && state.paused.has(tabId) && !READ_ONLY.has(method)) {
     const ps = state.paused.get(tabId);
@@ -1946,7 +2177,23 @@ async function handleCall(method, p) {
     if (state.confirming.has(tabId) && !ASKABLE.has(method)) throw new Error(STILL_DECIDING);
     await gate(tabId, method, p);
   }
-  const res = tabId != null && DIALOG_ACTIONS.has(method) ? await withDialogs(tabId, method, p, () => runCall(method, p)) : await runCall(method, p);
+  // A secret is looked up here, after the user's answer and as late as it can be.
+  const secretRefs = [];
+  if (tabId != null && method === "type" && p.secret) {
+    p.text = await secretValue(tabId, p.secret, p.ref);
+    secretRefs.push(p.ref);
+  }
+  if (tabId != null && method === "fill") {
+    for (const f of p.fields || []) {
+      if (!f.secret) continue;
+      f.value = await secretValue(tabId, f.secret, f.ref);
+      secretRefs.push(f.ref);
+    }
+  }
+  const res = await runGuarded(tabId, method, p);
+  // Shown as dots from now on, so a screenshot doesn't carry it either.
+  for (const r of secretRefs) { const fr = splitRef(r); toContent(tabId, { cmd: "hideValue", ref: fr.ref }, false, fr.frameId).catch(() => {}); }
+  if (secretRefs.length && res?.note) res.note = method === "type" ? res.note.replace(/^Typed into/, `Typed the secret “${p.secret}” into`) : `${res.note} (with ${secretRefs.length === 1 ? "a secret" : `${secretRefs.length} secrets`})`;
   if (tabId != null && FEED_METHODS.has(method)) {
     const line = method === "navigate" ? (p.url ? `went to ${shortUrl(p.url)}` : p.action === "back" || p.action === "forward" ? `went ${p.action}` : "reloaded the page") : lowerFirst(res?.note);
     pushFeed(tabId, p.agent, line);
@@ -1956,13 +2203,22 @@ async function handleCall(method, p) {
   return res;
 }
 
+// Calls that take an address: none of them may reach a blocked site.
+const URL_METHODS = new Set(["openTab", "navigate", "startSession", "download", "watchFetch", "watchTab"]);
+
+async function runGuarded(tabId, method, p) {
+  const res = tabId != null && DIALOG_ACTIONS.has(method) ? await withDialogs(tabId, method, p, () => runCall(method, p)) : await runCall(method, p);
+  return res;
+}
+
 async function runCall(method, p) {
   const tabId = p.tabId;
   switch (method) {
     case "openTab": {
       if (p.openerTabId != null) await requireShared(p.openerTabId);
-      const t = await api.tabs.create({ url: p.url, active: true, openerTabId: p.openerTabId });
-      state.shared.set(t.id, { by: "agent", since: Date.now(), agent: p.agent, mode: p.openerTabId != null ? state.shared.get(p.openerTabId)?.mode || "full" : "full" });
+      const t = await api.tabs.create({ url: p.url, active: !(await keepingQuiet()), openerTabId: p.openerTabId });
+      const opener = p.openerTabId != null ? state.shared.get(p.openerTabId) : null;
+      state.shared.set(t.id, { by: "agent", since: Date.now(), agent: p.agent, mode: opener?.mode || "full", ...(viaBypass(opener) ? { via: "bypass" } : {}) });
       await persist();
       setBadge(t.id, true);
       if (p.openerTabId == null || state.shared.get(p.openerTabId)?.by === "agent") await groupTab(t.id, p.agent);
@@ -2029,7 +2285,7 @@ async function runCall(method, p) {
       return { note: `Now at ${t.url}` };
     }
     case "screenshot":
-      return screenshot(tabId, p.maxSide);
+      return p.devices?.length ? deviceShots(tabId, p) : screenshot(tabId, p.maxSide);
     case "find":
       return acrossNavigation(tabId, () => findElement(tabId, p));
     case "clickAt":
@@ -2114,7 +2370,7 @@ async function runCall(method, p) {
   }
   const fr = splitRef(p.ref);
   const res = await toContent(tabId, { cmd: method, ...p, ref: fr.ref }, true, fr.frameId);
-  if (!["readText", "waitFor", "mediaRead", "find", "tables"].includes(method)) await settle(tabId);
+  if (!["readText", "waitFor", "mediaRead", "find", "tables", "storage", "storageSet"].includes(method)) await settle(tabId);
   return res;
 }
 
@@ -2200,9 +2456,9 @@ async function setSiteDialogs(host, value) {
 // paying or sending, the user didn't already allow the action that opened it,
 // and the site isn't one where Tether never asks.
 async function needsUser(tabId, message, allowed) {
-  if (allowed || state.bypass || !DIALOG_RISKY.test(message || "")) return false;
+  if (allowed || !DIALOG_RISKY.test(message || "")) return false;
   const tab = await api.tabs.get(tabId).catch(() => null);
-  return (await siteAsk(hostOf(tab?.url || ""))) !== "never";
+  return (await askMode(hostOf(tab?.url || ""))) !== "never";
 }
 
 // How to answer, or null to leave it open for the agent. For a confirm or
@@ -3071,6 +3327,50 @@ async function sized({ data, bmp, viewport }, maxSide) {
   return out;
 }
 
+// The same page at several device sizes, one image each, for a layout review.
+// Only the size and touch change, so nothing reloads; the tab goes back to
+// what it was (its own size, or the device emulate set) when the last one is
+// taken. A site that serves phones a different page needs emulate and a reload.
+async function deviceShots(tabId, p) {
+  if (!state.cdp.has(tabId)) throw new Error(HAS_CDP ? "Screenshots at other device sizes need Real input on in Tether's settings, which lets Tether use the browser's debugger on shared tabs." : "Screenshots at other device sizes work in Chrome and Edge only.");
+  const unknown = p.devices.find((d) => !DEVICES[d]);
+  if (unknown) throw new Error(`Unknown device “${unknown}”. Use: ${Object.keys(DEVICES).join(", ")}.`);
+  const cur = emulating.get(tabId);
+  const shots = [];
+  await toContent(tabId, { cmd: "pill", hidden: true }).catch(() => {});
+  try {
+    for (const name of p.devices) {
+      const d = DEVICES[name];
+      // The layout is what is being looked at, so the first screen gets at
+      // most two pixels per CSS pixel and a whole page one, which keeps a long
+      // page small enough to read.
+      await cdp(tabId, "Emulation.setDeviceMetricsOverride", { width: d.width, height: d.height, deviceScaleFactor: p.fullPage ? 1 : Math.min(d.scale, 2), mobile: d.mobile, screenWidth: d.width, screenHeight: d.height });
+      await cdp(tabId, "Emulation.setTouchEmulationEnabled", { enabled: d.touch, maxTouchPoints: d.touch ? 5 : 1 });
+      await sleep(700);
+      const opts = { format: "jpeg", quality: 80 };
+      let tall = 0;
+      if (p.fullPage) {
+        const m = await cdp(tabId, "Page.getLayoutMetrics");
+        const size = m.cssContentSize || m.contentSize;
+        tall = Math.ceil(size.height);
+        Object.assign(opts, { captureBeyondViewport: true, clip: { x: 0, y: 0, width: d.width, height: Math.min(tall, FULL_PAGE_PX), scale: 1 } });
+      }
+      const data = (await cdp(tabId, "Page.captureScreenshot", opts)).data;
+      const bmp = await createImageBitmap(await (await fetch("data:image/jpeg;base64," + data)).blob()).catch(() => null);
+      const s = await sized({ data, bmp }, p.maxSide || (p.fullPage ? 0 : 1600));
+      shots.push({ device: name, size: `${d.width}x${d.height}`, cut: tall > FULL_PAGE_PX ? FULL_PAGE_PX : 0, ...s });
+    }
+  } finally {
+    if (cur?.width) {
+      await cdp(tabId, "Emulation.setDeviceMetricsOverride", { width: cur.width, height: cur.height, deviceScaleFactor: cur.scale, mobile: cur.mobile, screenWidth: cur.width, screenHeight: cur.height }).catch(() => {});
+    } else await cdp(tabId, "Emulation.clearDeviceMetricsOverride").catch(() => {});
+    await cdp(tabId, "Emulation.setTouchEmulationEnabled", { enabled: !!cur?.touch, maxTouchPoints: cur?.touch ? 5 : 1 }).catch(() => {});
+    toContent(tabId, { cmd: "pill", hidden: false }).catch(() => {});
+  }
+  return { shots };
+}
+const FULL_PAGE_PX = 4000; // a whole page is cut off this far down
+
 // ---------------------------------------------------------------- emulation
 // A phone or tablet, a slow or offline network, dark mode, a location: all
 // through the debugger, so Chromium with Real input only. It lasts until
@@ -3138,6 +3438,7 @@ async function emulate(tabId, p) {
     await cdp(tabId, "Emulation.clearGeolocationOverride").catch(() => {});
     await cdp(tabId, "Emulation.setEmulatedMedia", { media: "", features: [] }).catch(() => {});
     emulating.delete(tabId);
+    persistEmulating();
     broadcast();
     return { note: `Back to normal: the tab's own size, network and settings.${cur.ua ? " Reload so the site sees the real browser again." : ""}` };
   }
@@ -3186,9 +3487,30 @@ async function emulate(tabId, p) {
     await cdp(tabId, "Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: p.dark ? "dark" : "light" }] });
     cur.dark = p.dark;
   }
+  // What was asked for so far, to set it up again after a restart.
+  cur.req = { ...cur.req, ...Object.fromEntries(Object.entries(p).filter(([k, v]) => v != null && EMULATE_KEYS.includes(k))) };
+  if (p.network === "none") delete cur.req.network;
   emulating.set(tabId, cur);
+  persistEmulating();
   broadcast();
   return { note: `${emulationLine(cur)}.${notes.length ? " " + notes.join(" ") : ""}` };
+}
+
+const EMULATE_KEYS = ["device", "width", "height", "scale", "mobile", "touch", "userAgent", "network", "location", "dark"];
+const persistEmulating = () => api.storage.session.set({ emulating: Object.fromEntries([...emulating].map(([id, e]) => [id, e.req || {}])) }).catch(() => {});
+
+// After this background script restarts, what tabs were emulating is set up
+// again on the debugger, so the popup and the tab agree. A tab the debugger
+// can't reach any more is dropped from the list.
+async function restoreEmulation() {
+  const saved = (await api.storage.session.get("emulating")).emulating || {};
+  await Promise.all(Object.entries(saved).map(async ([id, req]) => {
+    const tabId = Number(id);
+    if (!state.shared.has(tabId) || emulating.has(tabId) || !Object.keys(req || {}).length) return;
+    await attachCdp(tabId);
+    if (state.cdp.has(tabId)) await emulate(tabId, req).catch(() => {});
+  }));
+  persistEmulating();
 }
 
 function emulationLine(e) {
@@ -3560,6 +3882,11 @@ async function popupState(tabId) {
     paired: s.paired,
     canConnect: !IS_FIREFOX,
     bypass: state.bypass,
+    skipAsk: state.skipAsk,
+    blocked: tab ? blockedSite(tab.url) : "",
+    site: tab ? siteName(tab.url) : "",
+    blockedSites: state.blocked,
+    secrets: Object.entries(state.secrets).map(([name, s]) => ({ name, site: s.site })),
     recordValues: state.recordValues,
     recording: tab ? state.recording.get(tab.id) || null : null,
     autoRecord: tab ? state.autoRecord.has(hostOf(tab.url)) : false,
@@ -3616,9 +3943,16 @@ api.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => ports.delete(port));
 });
 
+// What a page's content script may send. Everything else (sharing, bypass
+// mode, settings, secrets, the blocklist) is for Tether's own pages: the
+// popup, the side panel, settings and the prompt window.
+const PAGE_MESSAGES = new Set(["ring", "confirmAnswer", "stop", "pause", "resume", "rec", "pickSend", "console", "heartbeat", "pillState", "pageDialog"]);
+
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     await ready;
+    const fromPage = !String(sender.url || "").startsWith(api.runtime.getURL(""));
+    if (fromPage && !PAGE_MESSAGES.has(msg.type)) throw new Error("That can only be done from Tether's own pages.");
     switch (msg.type) {
       case "state":
         return popupState(msg.tabId);
@@ -3654,7 +3988,6 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case "confirmAnswer": {
         // From the popup or side panel (extension pages, which name the tab), or
         // from the pill on the page itself, which may only answer for its own tab.
-        const fromPage = !String(sender.url || "").startsWith(api.runtime.getURL(""));
         const id = fromPage ? sender.tab?.id : msg.tabId;
         if (id == null || (fromPage && msg.tabId != null && msg.tabId !== id)) return { ok: false };
         const c = state.confirming.get(id);
@@ -3666,6 +3999,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return { ok: true };
       case "stopAll":
         if (state.bypass) await setBypass(false);
+        // The agent's windows stay open but stop being its own, so a tab opened
+        // in one afterwards isn't shared.
+        state.agentWindows.clear();
+        await persistWindows();
         for (const id of [...state.shared.keys()]) await unshare(id);
         return { ok: true };
       case "startRec":
@@ -3712,9 +4049,21 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case "setBypass":
         await setBypass(msg.on);
         return { ok: true };
+      case "setBypassOptions":
+        await setBypassOptions(msg);
+        return { ok: true };
+      case "setBlocked":
+        return { ok: true, site: await setBlocked(msg.site, msg.on) };
+      case "saveSecret":
+        await saveSecret(msg);
+        return { ok: true };
+      case "deleteSecret":
+        await deleteSecret(msg.name);
+        return { ok: true };
       case "pause":
       case "resume": {
-        const id = msg.tabId ?? sender.tab?.id;
+        // The pill on a page speaks for its own tab only.
+        const id = fromPage ? sender.tab?.id : msg.tabId ?? sender.tab?.id;
         if (id == null || !state.shared.has(id)) return { ok: false };
         if (msg.type === "pause") pauseTab(id, { by: "user" });
         else resumeTab(id, true);

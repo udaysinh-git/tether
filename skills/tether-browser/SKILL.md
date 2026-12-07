@@ -15,7 +15,7 @@ You start with the everyday tools: tabs and sessions, `snapshot`, `read_text`, t
 
 | Group | What it holds |
 | --- | --- |
-| `devtools` | `network_requests`, `network_request`, `console_messages`, `cookies` |
+| `devtools` | `network_requests`, `network_request`, `console_messages`, `cookies`, `storage` |
 | `media` | `list_media`, `save_media`, `video_frame`, `wait_for_download`, `download_file`, `list_downloads`, `save_pdf` |
 | `watchers` | `save_watcher`, `list_watchers`, `run_watcher`, `delete_watcher` |
 | `customize` | styles (`apply_css`, `save_style`, ...), userscripts (`save_script`, `run_script`, ...), `get_requests`, `resolve_request` |
@@ -43,6 +43,12 @@ Use Playwright or a headless browser only when the user asks for it, when the jo
 Tabs you open with `open_tab` and tabs the page opens (links to new tabs, popups) join your session on their own. Everything in your own window is yours.
 
 Only call `request_bypass` (access to every tab) when the task really needs tabs the user already has open, like comparing what's in five of them. Give the reason in one plain sentence.
+
+To compare several tabs, read them in one call: `read_text` or `extract_table` with `tabs` (handles, or `["all"]` for every shared tab).
+
+The user can keep agents off a site. A call that says "The user keeps agents off example.com" is final: don't try another route to that site, and ask them in chat if the task needs it.
+
+When `list_tabs` shows secrets saved for a site, log in or fill a key with `type` or `fill_form` and `secret: "<name>"` in place of the text. You never see the value, and results show `[secret <name>]` where it would be. Don't try to read it back. In a flow, a `type` step takes `secret` the same way.
 
 ## The loop
 
@@ -83,7 +89,7 @@ Clicks and keys arrive as real input in Chromium browsers, so sites treat them l
 
 - A CAPTCHA, a login, a 2FA or OTP code, a payment confirmation, or any choice that is theirs: call `wait_for_user` with a one-sentence `message`. The tab comes to the front with your message and a Done button, and the call returns when they press it (default wait 5 minutes). Then continue from the snapshot it returns.
 - If an action fails with "The user paused this tab", they pressed Pause to do something themselves. Call `wait_for_user` without a message to wait for Resume. Don't retry the action in a loop.
-- An upload waits for the user to press Allow on the page, which names the files and the site, unless bypass mode is on or they chose "Always here" for that site before. Find the files and the control first, so the question is the only thing left.
+- An upload waits for the user to press Allow on the page, which names the files and the site, unless they chose "Always here" for that site before or turned on Skip approvals in bypass mode. Find the files and the control first, so the question is the only thing left.
 - A click on a button that buys, pays, sends, posts or deletes (or Enter in such a form) waits for the user to press Allow on the page. If the call says they haven't answered yet, repeat the exact same call to keep waiting. If they declined, don't retry; ask in chat. Some sites are set to ask before every action.
 - A tab marked "read only" in `list_tabs` can be read but not acted on. If the task needs actions there, ask the user to switch it to full control in the Tether popup.
 
@@ -98,7 +104,7 @@ These tools are in the `media` group.
 
 ## Testing a site on a phone or a slow network
 
-`emulate` is in the `testing` group and works in Chrome and Edge with Real input on. `device` is "iPhone 15", "Pixel 8", "iPad" or "laptop", or give `width` and `height`. The iPad sends a Mac user agent with touch, like a real one, and the Pixel reports the Chrome version of the browser you're in. Reload after setting a device so the site sees the phone from its first request. `network` is `offline`, `slow-3g`, `fast-3g`, `4g` or `none`; `dark` switches the colour scheme; `location` sets coordinates, though the site still asks the user for permission. Clicks become taps while touch is on, and screenshots and `click_at` work at the emulated size. Call it with `reset: true` when you're done. It can't change the time zone or language: Chrome refuses those to extensions.
+`emulate` is in the `testing` group and works in Chrome and Edge with Real input on. `device` is "iPhone 15", "Pixel 8", "iPad" or "laptop", or give `width` and `height`. The iPad sends a Mac user agent with touch, like a real one, and the Pixel reports the Chrome version of the browser you're in. Reload after setting a device so the site sees the phone from its first request. `network` is `offline`, `slow-3g`, `fast-3g`, `4g` or `none`; `dark` switches the colour scheme; `location` sets coordinates, though the site still asks the user for permission. Clicks become taps while touch is on, and screenshots and `click_at` work at the emulated size. Call it with `reset: true` when you're done. It can't change the time zone or language: Chrome refuses those to extensions. For a layout check at several sizes you don't need `emulate`: `screenshot` with `devices: ["iPhone 15", "iPad", "laptop"]` returns one image per device and puts the tab back as it was, and `full_page: true` takes the whole page (up to 4000 px tall).
 
 ## Watching a page for the user
 
@@ -117,6 +123,7 @@ These tools are in the `devtools` group.
 - `console_messages` (filter `level: "error"`) for errors and logs.
 - `network_requests` to list calls (filter by URL text, `type: "xhr"`, or `failedOnly`), then `network_request` with an id for headers and both bodies.
 - `cookies` for the current page's cookies, including httpOnly.
+- `storage` for localStorage, sessionStorage and IndexedDB: with only `tab` it lists all three, `area` and `key` read one value, `value` sets it and `remove` deletes it. For IndexedDB pass `db` and `store`.
 
 Logs start when the tab is shared. To catch a page load, share or open the tab first, then `navigate` with `action: "reload"`.
 

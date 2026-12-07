@@ -8,7 +8,7 @@ const detail = q.get("detail") || "";
 const COPY = {
   bypass: {
     title: `${agent} wants access to all your tabs`,
-    body: "Bypass mode lets it read and control every open tab, including ones you haven't shared. It stays on until you turn it off in the Tether popup or close the browser.",
+    body: `Bypass mode lets it read and control every open tab, including ones you haven't shared. It stays on until you turn it off in the Tether popup or close the browser.${detail === "skip" ? " Skip approvals is on, so it won't ask before buying, sending, deleting or uploading." : ""}`,
     allow: "Allow",
   },
   window: {

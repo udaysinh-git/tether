@@ -56,6 +56,7 @@ async function load() {
   const st = await send({ type: "state", tabId: -1 });
   const { key = "", autoRecord = [], standby, askWindow, showCursor, showPill, sounds, askRisky } = await api.storage.local.get(["key", "autoRecord", "standby", "askWindow", "showCursor", "showPill", "sounds", "askRisky"]);
   $("askRisky").setAttribute("aria-checked", String(askRisky !== false));
+  $("quietTabs").setAttribute("aria-checked", String(!!(await api.storage.local.get("quietTabs")).quietTabs));
   $("sounds").setAttribute("aria-checked", String(sounds !== false));
   $("showPill").setAttribute("aria-checked", String(showPill !== false));
   $("showCursor").setAttribute("aria-checked", String(showCursor !== false));
@@ -81,6 +82,13 @@ async function load() {
   if (st.userScripts === "ok") us.textContent = "Scripts set to run on every visit are active.";
   else if (isFirefox) setHTML(us, `Scripts that run on every visit need one more permission. <button id="grant">Allow user scripts</button>`);
   else setHTML(us, `To let scripts run on every visit, open <span class="cmd">chrome://extensions</span>, click Details on Tether and turn on “Allow user scripts”. Then <a href="#" id="recheck">check again</a>.`);
+
+  setHTML($("blockedSites"), st.blockedSites.length
+    ? st.blockedSites.map((s) => `<div class="script line" style="align-items:center"><p class="grow">${esc(s)}</p><button class="quiet" data-unblock="${esc(s)}">Remove</button></div>`).join("")
+    : `<p class="muted">No site is blocked.</p>`);
+  setHTML($("secretList"), st.secrets.length
+    ? st.secrets.map((s) => `<div class="script line" style="align-items:center"><div class="grow"><p class="name">${esc(s.name)}</p><p class="faint">${esc(s.site)}</p></div><button class="quiet" data-secret-del="${esc(s.name)}">Delete</button></div>`).join("")
+    : `<p class="muted">No secrets saved.</p>`);
 
   $("recValues").setAttribute("aria-checked", String(st.recordValues));
   setHTML($("autoSites"), autoRecord.length
@@ -148,6 +156,33 @@ function flip(btn) {
   return on;
 }
 
+$("blockForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const out = $("blockResult");
+  try {
+    await send({ type: "setBlocked", site: $("blockSite").value, on: true });
+    $("blockSite").value = "";
+    out.hidden = true;
+  } catch (err) {
+    out.textContent = err.message;
+    out.hidden = false;
+  }
+  load();
+});
+
+$("secretForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const out = $("secretResult");
+  try {
+    await send({ type: "saveSecret", name: $("secretName").value, site: $("secretSite").value, value: $("secretValue").value });
+    for (const id of ["secretName", "secretSite", "secretValue"]) $(id).value = "";
+    out.textContent = "Saved.";
+  } catch (err) {
+    out.textContent = err.message;
+  }
+  load();
+});
+
 $("installFile").addEventListener("change", async (e) => {
   const out = $("installResult");
   for (const f of e.target.files) {
@@ -170,6 +205,7 @@ document.addEventListener("click", async (e) => {
   if (t.id === "askWindow") return send({ type: "setSettings", askWindow: flip(t) });
   if (t.id === "showCursor") return api.storage.local.set({ showCursor: flip(t) });
   if (t.id === "askRisky") return api.storage.local.set({ askRisky: flip(t) });
+  if (t.id === "quietTabs") return api.storage.local.set({ quietTabs: flip(t) });
   if (t.id === "groupTabs") return api.storage.local.set({ groupTabs: flip(t) });
   if (t.id === "nameGroups") {
     e.preventDefault();
@@ -192,6 +228,14 @@ document.addEventListener("click", async (e) => {
   }
   if (t.dataset.host) {
     await send({ type: "setAutoRecord", host: t.dataset.host, on: false });
+    return load();
+  }
+  if (t.dataset.unblock) {
+    await send({ type: "setBlocked", site: t.dataset.unblock, on: false });
+    return load();
+  }
+  if (t.dataset.secretDel) {
+    await send({ type: "deleteSecret", name: t.dataset.secretDel });
     return load();
   }
   if (t.dataset.toggle) {

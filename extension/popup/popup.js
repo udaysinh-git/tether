@@ -87,8 +87,12 @@ function tabCard() {
     return `<section class="card">${page}<p class="muted">Browser and store pages can't be shared.</p></section>`;
   }
 
+  if (st.blocked) {
+    return `<section class="card">${page}<p class="muted">Agents can't use ${esc(st.blocked)}. It's on your list in settings. <a href="#" data-act="unblock">Allow it again</a></p></section>`;
+  }
+
   if (!t.shared) {
-    const hint = st.bypass ? "Bypass mode is on, so agents can already reach this tab." : "Agents can read and use this tab, and any tab it opens, until you stop. Read only lets them look without clicking or typing.";
+    const hint = (st.bypass ? "Bypass mode is on, so agents can already reach this tab." : "Agents can read and use this tab, and any tab it opens, until you stop. Read only lets them look without clicking or typing.") + ` <a href="#" data-act="block" title="Agents will never see or use ${esc(st.site)}, in bypass mode too">Keep agents off this site</a>`;
     return `
       <section class="card" data-morph="tab">
         ${page}
@@ -150,7 +154,8 @@ const ASK_LABELS = { risky: "Risky actions", all: "Every action", never: "Never"
 function askRow() {
   const t = st.tab;
   if (!st.paired || !t?.shareable) return "";
-  const hint = { risky: "You allow or deny buttons that buy, pay, send, post or delete, and every upload.", all: "You allow or deny every click, keystroke and script.", never: "Agents act without asking here, uploads too." }[st.siteAsk];
+  const skipping = st.bypass && st.skipAsk && st.siteAsk !== "all";
+  const hint = skipping ? "Skip approvals is on in bypass mode, so agents act without asking here." : { risky: "You allow or deny buttons that buy, pay, send, post or delete, and every upload.", all: "You allow or deny every click, keystroke and script.", never: "Agents act without asking here, uploads too." }[st.siteAsk];
   return `
     <div class="toggle-row ask-row">
       <div class="grow">
@@ -241,7 +246,19 @@ function bypassRow() {
         <p class="faint">${st.bypass ? '<span class="on">On.</span> Agents can use every tab until you turn it off or close the browser.' : "Let agents use every tab, not just shared ones."}</p>
       </div>
       <button class="switch" role="switch" aria-checked="${st.bypass}" aria-label="Bypass mode" data-act="bypass"></button>
-    </section>`;
+    </section>
+    ${st.bypass ? bypassOption("skipAsk", "Skip approvals", st.skipAsk ? "Agents buy, send, delete and upload without asking, except on sites set to ask before every action." : "Agents still ask before risky actions and uploads.") : ""}`;
+}
+
+function bypassOption(key, name, hint) {
+  return `
+    <div class="toggle-row sub-row">
+      <div class="grow">
+        <p>${name}</p>
+        <p class="faint">${hint}</p>
+      </div>
+      <button class="switch small" role="switch" aria-checked="${!!st[key]}" aria-label="${name}" data-act="bypassOption" data-key="${key}" data-on="${!st[key]}"></button>
+    </div>`;
 }
 
 function footer() {
@@ -520,6 +537,15 @@ app.addEventListener("click", async (e) => {
         break;
       case "bypass":
         await send({ type: "setBypass", on: !st.bypass });
+        break;
+      case "block":
+        await send({ type: "setBlocked", site: st.site, on: true });
+        break;
+      case "unblock":
+        await send({ type: "setBlocked", site: st.blocked, on: false });
+        break;
+      case "bypassOption":
+        await send({ type: "setBypassOptions", [b.dataset.key]: b.dataset.on === "true" });
         break;
       case "compose":
         sound("whisk", { pitch: 1.6 });

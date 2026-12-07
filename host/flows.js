@@ -62,7 +62,9 @@ function checkStep(s, i) {
   const target = s.selector || s.name;
   if (s.do === "open" && !s.url) throw new Error(`${n} needs url.`);
   if (["click", "type", "select", "check", "upload"].includes(s.do) && !target) throw new Error(`${n} needs selector or name to find its element.`);
-  if (["type", "select", "upload"].includes(s.do) && typeof s.value !== "string") throw new Error(`${n} needs value as a string.`);
+  if (s.secret != null && (s.do !== "type" || typeof s.secret !== "string" || !s.secret)) throw new Error(`${n}: secret is the name of a saved secret, for a type step.`);
+  if (s.do === "type" && s.secret && s.value != null) throw new Error(`${n} takes value or secret, not both.`);
+  if (["type", "select", "upload"].includes(s.do) && typeof s.value !== "string" && !(s.do === "type" && s.secret)) throw new Error(`${n} needs value as a string${s.do === "type" ? ", or secret with the name of a saved secret" : ""}.`);
   if (s.do === "check" && typeof s.value !== "boolean") throw new Error(`${n} needs value true or false.`);
   if (s.do === "press" && !s.key) throw new Error(`${n} needs key.`);
   if (s.do === "wait" && !s.text && !s.ms) throw new Error(`${n} needs text or ms.`);
@@ -198,7 +200,8 @@ async function runStep(hub, handle, s, agent, leftMs) {
     case "click":
       return (await call("click", { ref: await locate(hub, handle, s), dialog: s.dialog })).note;
     case "type":
-      return (await call("type", { ref: await locate(hub, handle, s), text: s.value, submit: s.submit })).note;
+      // A secret is typed by the browser from its own store; only its name is in the flow.
+      return (await call("type", { ref: await locate(hub, handle, s), ...(s.secret ? { secret: s.secret } : { text: s.value }), submit: s.submit })).note;
     case "select":
       return (await call("select", { ref: await locate(hub, handle, s), values: [s.value] })).note;
     case "check":

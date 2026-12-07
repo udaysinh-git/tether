@@ -50,6 +50,13 @@
         </div>
         <div class="line">
           <div class="grow">
+            <p>Don't bring tabs to the front</p>
+            <p class="faint">The agent's tabs and its window open behind what you're doing. When it asks first or needs you, a notification takes the place of the jump to the tab, and clicking it takes you there.</p>
+          </div>
+          <button id="quietTabs" class="switch" role="switch" aria-checked="false" aria-label="Don't bring tabs to the front"></button>
+        </div>
+        <div class="line">
+          <div class="grow">
             <p>Ask before risky actions</p>
             <p class="faint">When an agent is about to press a button that buys, pays, sends, posts or deletes, the page shows Allow and Deny and nothing happens until you choose. Each site can also ask before every action, or never, from the popup.</p>
           </div>
@@ -76,6 +83,36 @@
           </div>
           <button id="showPill" class="switch" role="switch" aria-checked="true" aria-label="Show status on the page"></button>
         </div>
+      </section>
+
+      <section>
+        <h2>Sites agents can't use</h2>
+        <p class="faint">Your bank, your email, your password manager. A tab on one of these sites is never listed, shared or acted on, and agents can't open, fetch or download from it, in bypass mode too. A name covers the site and everything under it.</p>
+        <div id="blockedSites"></div>
+        <form id="blockForm" class="line" style="align-items:center">
+          <input id="blockSite" class="grow" type="text" placeholder="example.com" autocomplete="off" spellcheck="false" aria-label="Site to keep agents off" />
+          <button class="primary" type="submit">Add</button>
+        </form>
+        <p id="blockResult" class="faint" hidden></p>
+      </section>
+
+      <section>
+        <h2>Secrets</h2>
+        <p class="faint">Save a password or key under a name, for one site. An agent types it by name and never sees the value: Tether fills the field, shows it as dots, and puts the name in place of the value in everything it sends back. A script the agent runs on that page could still read the field, as any script on the page can. Secrets stay in this browser's extension storage and never go to the Tether host.</p>
+        <div id="secretList"></div>
+        <form id="secretForm" class="grid">
+          <label>Name
+            <input id="secretName" type="text" placeholder="github-token" autocomplete="off" spellcheck="false" />
+          </label>
+          <label>Site
+            <input id="secretSite" type="text" placeholder="github.com" autocomplete="off" spellcheck="false" />
+            <span class="faint">It can only be typed on this site and the sites under it.</span>
+          </label>
+          <label>Value
+            <input id="secretValue" type="password" autocomplete="new-password" spellcheck="false" />
+          </label>
+          <div><button class="primary" type="submit">Save secret</button> <span id="secretResult" class="faint"></span></div>
+        </form>
       </section>
 
       <section id="trustedSection" hidden>

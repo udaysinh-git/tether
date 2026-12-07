@@ -160,7 +160,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     async () => {
       const tabs = hub.allTabs();
       if (!tabs.length) return text(hub.browsers.size ? NO_TABS : NO_BROWSER);
-      const line = (t) => `${t.tab}${t.active ? " (active)" : ""}${t.readOnly ? " (read only: you can read it but not act)" : ""}  ${t.title || "(untitled)"}\n    ${t.url}`;
+      const line = (t) => `${t.tab}${t.active ? " (active)" : ""}${t.readOnly ? " (read only: you can read it but not act)" : ""}  ${t.title || "(untitled)"}\n    ${t.url}${t.secrets?.length ? `\n    Secrets the user saved for this site, which type and fill_form take by name: ${t.secrets.join(", ")}` : ""}`;
       const shared = tabs.filter((t) => t.shared !== false);
       const rest = tabs.filter((t) => t.shared === false);
       let out = shared.length ? "Shared tabs:\n" + shared.map(line).join("\n") : "No tab is shared yet.";
@@ -208,11 +208,30 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     }
   );
 
+  // Several tabs for one call: handles, or ["all"] for every shared tab.
+  const MANY = 12;
+  const tabs = z.array(z.string()).optional().describe('Several tabs in one call: handles, or ["all"] for every shared tab.');
+  const many = (list) => {
+    const all = hub.allTabs();
+    const handles = list.length === 1 && list[0] === "all" ? all.filter((t) => t.shared !== false).map((t) => t.tab) : list.map((h) => hub.resolveTab(h).handle);
+    const uniq = [...new Set(handles)];
+    if (!uniq.length) throw new Error(hub.browsers.size ? NO_TABS : NO_BROWSER);
+    if (uniq.length > MANY) throw new Error(`That is ${uniq.length} tabs. One call takes at most ${MANY}.`);
+    return uniq.map((handle) => ({ handle, head: `## ${handle}  ${all.find((t) => t.tab === handle)?.title || "(untitled)"}\n${all.find((t) => t.tab === handle)?.url || ""}` }));
+  };
+
   tool(
     "read_text",
-    "Get the visible text of the page, or of one element, as plain text. Good for reading articles, tables and results.",
-    { tab, ref: ref.optional(), maxChars: z.number().int().optional().describe("Default 20000.") },
-    async (a) => text((await hub.callTab(a.tab, "readText", { ref: a.ref, maxChars: a.maxChars ?? 20000 })).text)
+    "Get the visible text of the page, or of one element, as plain text. Good for reading articles, tables and results. With tabs it reads several pages at once, each under its handle and title.",
+    { tab, tabs, ref: ref.optional(), maxChars: z.number().int().optional().describe("Default 20000, or 60000 split between several tabs.") },
+    async (a) => {
+      if (!a.tabs?.length) return text((await hub.callTab(a.tab, "readText", { ref: a.ref, maxChars: a.maxChars ?? 20000 })).text);
+      if (a.ref) throw new Error("A ref belongs to one tab. Leave it out to read several.");
+      const list = many(a.tabs);
+      const maxChars = a.maxChars ?? Math.max(2000, Math.floor(60000 / list.length));
+      const parts = await Promise.all(list.map(({ handle, head }) => hub.callTab(handle, "readText", { maxChars }).then((r) => `${head}\n\n${r.text}`, (e) => `${head}\n\nCouldn't read this tab: ${e.message}`)));
+      return text(parts.join("\n\n"));
+    }
   );
 
   tool("click", "Click an element. If it looks like it buys, pays, sends, posts or deletes, the user is asked to allow it on the page first and the call waits (up to two minutes); if they decline, the call fails and you should not retry.", { tab, ref, double: z.boolean().optional(), dialog, dialog_text: dialogText }, (a) => act(a, "click", { ref: a.ref, double: a.double, dialog: a.dialog, dialogText: a.dialog_text }, `clicked ${a.ref}`));
@@ -221,16 +240,25 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
 
   tool(
     "type",
-    "Type into a text field or editable area. Replaces the current value unless append is true. With submit, a form whose button buys, sends, posts or deletes waits for the user to allow it.",
-    { tab, ref, text: z.string(), append: z.boolean().optional(), submit: z.boolean().optional().describe("Press Enter afterwards.") },
-    (a) => act(a, "type", { ref: a.ref, text: a.text, append: a.append, submit: a.submit }, `typed into ${a.ref}`)
+    "Type into a text field or editable area. Replaces the current value unless append is true. With submit, a form whose button buys, sends, posts or deletes waits for the user to allow it. For a password or key the user saved in Tether, pass secret with its name in place of text: Tether types it and you never see the value.",
+    { tab, ref, text: z.string().optional(), secret: z.string().optional().describe("Name of a saved secret (list_tabs shows the names for a site)."), append: z.boolean().optional(), submit: z.boolean().optional().describe("Press Enter afterwards.") },
+    (a) => {
+      if ((a.text == null) === (a.secret == null)) throw new Error("Pass text, or secret with the name of a saved secret.");
+      if (a.secret) needs070(a, "type secrets");
+      return act(a, "type", { ref: a.ref, text: a.text, secret: a.secret, append: a.append, submit: a.submit }, `typed into ${a.ref}`);
+    }
   );
 
   tool(
     "fill_form",
-    "Fill several fields at once. Text fields take a string, checkboxes and radios take true or false, selects take the option label or value.",
-    { tab, fields: z.array(z.object({ ref, value: z.union([z.string(), z.boolean(), z.number()]) })) },
-    (a) => act(a, "fill", { fields: a.fields }, `filled ${a.fields.length} field${a.fields.length === 1 ? "" : "s"}`, ACT_MS, "fill_form")
+    "Fill several fields at once. Text fields take a string, checkboxes and radios take true or false, selects take the option label or value. A field can take secret, the name of a saved secret, in place of value.",
+    { tab, fields: z.array(z.object({ ref, value: z.union([z.string(), z.boolean(), z.number()]).optional(), secret: z.string().optional() })) },
+    (a) => {
+      const bad = a.fields.find((f) => (f.value == null) === (f.secret == null));
+      if (bad) throw new Error(`Field ${bad.ref} needs value, or secret with the name of a saved secret.`);
+      if (a.fields.some((f) => f.secret)) needs070(a, "fill in secrets");
+      return act(a, "fill", { fields: a.fields }, `filled ${a.fields.length} field${a.fields.length === 1 ? "" : "s"}`, ACT_MS, "fill_form");
+    }
   );
 
   tool(
@@ -266,10 +294,27 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
 
   tool(
     "screenshot",
-    "Take a screenshot of the visible part of a shared tab. The tab is brought to the front first. Pass max_side=1280 when you plan to use click_at: an image above your vision limit is shrunk before you see it, which would shift the coordinates.",
-    { tab, max_side: z.number().int().optional().describe("Scale the image down so its longer side is at most this many pixels.") },
+    "Take a screenshot of the visible part of a shared tab. The tab is brought to the front first. Pass max_side=1280 when you plan to use click_at: an image above your vision limit is shrunk before you see it, which would shift the coordinates. With devices it returns the page at each of those sizes, for a layout review (Chrome and Edge with Real input).",
+    {
+      tab,
+      max_side: z.number().int().optional().describe("Scale the image down so its longer side is at most this many pixels."),
+      devices: z.array(z.enum(["iPhone 15", "Pixel 8", "iPad", "laptop"])).optional().describe("One image per device size. Not for click_at."),
+      full_page: z.boolean().optional().describe("With devices: the whole page, not only the first screen."),
+    },
     async (a) => {
       const { browser, tabId, handle } = hub.resolveTab(a.tab);
+      if (a.devices?.length) {
+        needs070(a, "take screenshots at other device sizes");
+        hub.activity(agentName(), "screenshot", handle, `took screenshots at ${a.devices.length} device size${a.devices.length === 1 ? "" : "s"}`);
+        const res = await hub.call(browser, "screenshot", { tabId, maxSide: a.max_side, devices: [...new Set(a.devices)], fullPage: a.full_page }, 90000);
+        const content = [];
+        for (const s of res.shots) {
+          content.push({ type: "text", text: `${s.device}, ${s.size}${a.full_page ? ", whole page" : ""}${s.cut ? ` (cut off at ${s.cut} px down)` : ""}:` });
+          content.push({ type: "image", data: s.data, mimeType: s.mimeType });
+        }
+        content.push({ type: "text", text: "The tab is back at its own size. These show the layout at each size with the same browser; a site that serves phones a different page needs emulate and a reload." });
+        return { content };
+      }
       hub.activity(agentName(), "screenshot", handle, "took a screenshot");
       const res = await hub.call(browser, "screenshot", { tabId, maxSide: a.max_side });
       const content = [{ type: "image", data: res.data, mimeType: res.mimeType }];
@@ -321,7 +366,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
 
   tool(
     "upload_file",
-    `Upload files from this computer with no file dialog. Point ref at what the user would use: an Upload button, a drop area, a chat box, a file input. If it opens a menu ("From computer"), call again on the item. Without ref it lists what paths match. The user is asked first unless bypass is on or the site is allowed; don't retry a declined upload.`,
+    `Upload files from this computer with no file dialog. Point ref at what the user would use: an Upload button, a drop area, a chat box, a file input. If it opens a menu ("From computer"), call again on the item. Without ref it lists what paths match. The user is asked first unless the site is allowed or they turned approvals off; don't retry a declined upload.`,
     {
       tab,
       ref: ref.optional(),
@@ -374,9 +419,26 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
 
   tool(
     "extract_table",
-    "Read a table or a list of similar items (orders, results) as rows. Without ref it lists them.",
-    { tab, ref: ref.optional(), format: z.enum(["markdown", "csv", "json"]).optional(), scroll_to_end: z.boolean().optional().describe("Load every row first."), max_rows: z.number().int().optional() },
+    "Read a table or a list of similar items (orders, results) as rows. Without ref it lists them. With tabs it reads the biggest one on each of several pages.",
+    { tab, tabs, ref: ref.optional(), format: z.enum(["markdown", "csv", "json"]).optional(), scroll_to_end: z.boolean().optional().describe("Load every row first."), max_rows: z.number().int().optional() },
     async (a, ctx) => {
+      if (a.tabs?.length) {
+        if (a.ref || a.scroll_to_end) throw new Error("ref and scroll_to_end belong to one tab. Leave them out to read several.");
+        const parts = await Promise.all(many(a.tabs).map(async ({ handle, head }) => {
+          try {
+            needs070({ tab: handle }, "extract tables");
+            const found = (await hub.callTab(handle, "tables", {}, 45000)).found || [];
+            if (!found.length) return `${head}\n\nNo tables or lists of similar items on this page.`;
+            const big = found.reduce((x, y) => (y.rows > x.rows ? y : x));
+            const r = await hub.callTab(handle, "tables", { ref: big.ref, maxRows: a.max_rows ?? 100 }, 45000);
+            const others = found.filter((f) => f !== big).map((f) => `${f.ref} ${f.kind}${f.name ? ` “${f.name}”` : ""} (${f.rows} rows)`);
+            return `${head}\n\n${tableSummary(r)} (${big.ref})\n\n${formatTable(r.columns, r.rows, a.format || "markdown")}${others.length ? `\n\nAlso on this page: ${others.join(", ")}.` : ""}`;
+          } catch (e) {
+            return `${head}\n\nCouldn't read this tab: ${e.message}`;
+          }
+        }));
+        return text(parts.join("\n\n"));
+      }
       needs070(a, "extract tables");
       const { handle } = hub.resolveTab(a.tab);
       let r;
@@ -673,6 +735,32 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     async (a) => text((await hub.callTab(a.tab, "cookies", {})).text)
   );
 
+  tool(
+    "storage",
+    "Read or change what the tab's site keeps in the browser: localStorage, sessionStorage and IndexedDB. With only tab it lists all three. area and key read one value in full; value sets it and remove deletes it. For IndexedDB pass db and store to list records, key for one record, value to save one.",
+    {
+      tab,
+      area: z.enum(["local", "session", "indexeddb"]).optional(),
+      key: z.string().optional().describe("For IndexedDB, JSON for a key that isn't text, like 42."),
+      value: z.string().optional().describe("The new value. For IndexedDB, the record as JSON."),
+      remove: z.boolean().optional().describe("Delete the key or record."),
+      db: z.string().optional(),
+      store: z.string().optional().describe("IndexedDB object store."),
+      limit: z.number().int().optional().describe("IndexedDB records to list. Default 20."),
+      maxChars: z.number().int().optional().describe("Limit for one value. Default 20000."),
+    },
+    async (a) => {
+      needs070(a, "read page storage");
+      const { handle } = hub.resolveTab(a.tab);
+      if (a.value !== undefined || a.remove) {
+        if (!a.area) throw new Error("Pass area (local, session or indexeddb) to change something.");
+        const r = await hub.callTab(handle, "storageSet", { area: a.area, key: a.key, value: a.value, remove: a.remove, db: a.db, store: a.store, agent: agentName() }, ACT_MS);
+        return text(`${r.note}.`);
+      }
+      return text((await hub.callTab(handle, "storage", { area: a.area, key: a.key, db: a.db, store: a.store, limit: a.limit, maxChars: a.maxChars })).text);
+    }
+  );
+
   // ---- user scripts (Tampermonkey-compatible .user.js files) ----
 
   const where = (s) => (s.matches.length ? s.matches : s.includes).join(", ") || "every site";
@@ -912,6 +1000,7 @@ export function registerTools(server, hub, agentName, { mode = "lazy", groups = 
     scope: z.array(z.string()).optional().describe("For an element inside shadow roots: selectors of the shadow hosts on the way down, outermost first, as a recording gives them. Without it every shadow root is searched."),
     frame: z.string().optional().describe("For an element inside an embedded frame from another site: part of that frame's address, e.g. \"pay.example.com\". Without it the page is searched first, then every frame."),
     value: z.union([z.string(), z.boolean()]).optional().describe("Text to type, option to select, true/false for check, or for upload the file path (usually an input like {{file}}; ~, wildcards and folders work as in upload_file)."),
+    secret: z.string().optional().describe("For type, in place of value: the name of a secret the user saved for the site. The flow holds only the name."),
     submit: z.boolean().optional().describe("For type: press Enter afterwards."),
     dialog: z.enum(["accept", "dismiss"]).optional().describe("For click and press: how to answer a confirm box the step opens."),
     key: z.string().optional().describe('For press, e.g. "Enter".'),

@@ -2570,7 +2570,153 @@
 
   // ------------------------------------------------------------ wiring
 
-  const handlers = { snapshot, readText, tables, locate, focusFor, click, hover, type, fill, select, press, scroll, waitFor, uploadTarget, uploadDone, uploadHints, dragPoints, dragDone, listMedia, mediaRead, videoFrame, risk, find, clickAt, pointAt, viewport };
+  // ------------------------------------------------------------ secrets
+  // A field an agent filled with one of the user's secrets shows dots from
+  // then on, as a password field does, so a screenshot doesn't carry it.
+  function hideValue({ ref }) {
+    const el = byRef(ref);
+    const ty = (el.type || "").toLowerCase();
+    if (ty === "password") return { ok: true };
+    el.style.setProperty("-webkit-text-security", "disc", "important");
+    // Where the browser doesn't know that property, a one-line text field
+    // becomes a password field, which every browser draws as dots.
+    if (getComputedStyle(el).getPropertyValue("-webkit-text-security") !== "disc" && el.tagName === "INPUT" && ["text", "search", "url", "email", "tel", ""].includes(ty)) {
+      try { el.type = "password"; } catch {}
+    }
+    return { ok: true };
+  }
+
+  // ------------------------------------------------------------ page storage
+  // localStorage, sessionStorage and IndexedDB of the page's own site. A
+  // content script shares them with the page, so this needs no debugger.
+
+  const clipText = (s, n) => (s.length > n ? `${s.slice(0, n)}… (${s.length} characters in all)` : s);
+  const idb = (req) => new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error || new Error("IndexedDB refused the request.")); });
+  const webStore = (area) => {
+    try { return area === "session" ? sessionStorage : localStorage; } catch { throw new Error("This page doesn't allow storage (a sandboxed page or one with storage turned off)."); }
+  };
+  // A key as the agent wrote it: JSON when it parses (numbers, arrays), else the text itself.
+  const idbKey = (k) => { if (typeof k !== "string") return k; try { return JSON.parse(k); } catch { return k; } };
+
+  // Opens a database only if it exists; indexedDB.open would make an empty one.
+  async function openDb(name) {
+    if (indexedDB.databases) {
+      const all = await indexedDB.databases();
+      if (!all.some((d) => d.name === name)) throw new Error(`No IndexedDB database called “${name}” on this site.${all.length ? ` There ${all.length === 1 ? "is" : "are"}: ${all.map((d) => d.name).join(", ")}.` : ""}`);
+    }
+    return new Promise((res, rej) => {
+      const req = indexedDB.open(name);
+      let made = false;
+      req.onupgradeneeded = () => { made = true; req.transaction.abort(); };
+      req.onsuccess = () => res(req.result);
+      req.onerror = () => rej(new Error(made ? `No IndexedDB database called “${name}” on this site.` : `Couldn't open “${name}”: ${req.error?.message || "refused"}`));
+      req.onblocked = () => rej(new Error(`“${name}” is busy with an upgrade. Try again in a moment.`));
+    });
+  }
+
+  function storeOf(db, store, mode) {
+    if (!store) throw new Error(`Pass store. “${db.name}” has: ${[...db.objectStoreNames].join(", ") || "no object stores"}.`);
+    if (!db.objectStoreNames.contains(store)) throw new Error(`“${db.name}” has no object store “${store}”. It has: ${[...db.objectStoreNames].join(", ") || "none"}.`);
+    return db.transaction(store, mode).objectStore(store);
+  }
+
+  const show = (v, n) => { let s; try { s = typeof v === "string" ? v : JSON.stringify(v); } catch { s = String(v); } return clipText(s ?? String(v), n); };
+
+  async function storage({ area, key, db: dbName, store, limit = 20, maxChars = 20000 }) {
+    const listWeb = (name) => {
+      const st = webStore(name);
+      const keys = Object.keys(st);
+      if (!keys.length) return `${name} storage: empty`;
+      return `${name} storage, ${keys.length} key${keys.length === 1 ? "" : "s"}:\n${keys.map((k) => `  ${k} (${(st.getItem(k) || "").length} characters): ${clipText(st.getItem(k) || "", 120)}`).join("\n")}`;
+    };
+    const listDbs = async () => {
+      if (!indexedDB.databases) return "IndexedDB: this browser can't list databases. Pass db with a name you know.";
+      const all = await indexedDB.databases();
+      if (!all.length) return "IndexedDB: no databases";
+      const lines = [];
+      for (const d of all) {
+        try {
+          const db = await openDb(d.name);
+          const names = [...db.objectStoreNames];
+          const counts = [];
+          for (const n of names) counts.push(`${n} (${await idb(db.transaction(n).objectStore(n).count())})`);
+          db.close();
+          lines.push(`  ${d.name} v${d.version}: ${counts.join(", ") || "no object stores"}`);
+        } catch (e) {
+          lines.push(`  ${d.name}: ${e.message}`);
+        }
+      }
+      return `IndexedDB, ${all.length} database${all.length === 1 ? "" : "s"} (object stores with their record counts):\n${lines.join("\n")}`;
+    };
+    if (!area) return { text: [listWeb("local"), listWeb("session"), await listDbs()].join("\n\n") };
+    if (area === "local" || area === "session") {
+      if (key == null) return { text: listWeb(area) };
+      const v = webStore(area).getItem(key);
+      if (v == null) throw new Error(`No key “${key}” in ${area} storage.`);
+      return { text: clipText(v, maxChars) };
+    }
+    if (!dbName) return { text: await listDbs() };
+    const db = await openDb(dbName);
+    try {
+      const os = storeOf(db, store, "readonly");
+      if (key != null) {
+        const v = await idb(os.get(idbKey(key)));
+        if (v === undefined) throw new Error(`No record with key ${show(idbKey(key), 80)} in “${store}”.`);
+        return { text: show(v, maxChars) };
+      }
+      const total = await idb(os.count());
+      const rows = [];
+      await new Promise((res, rej) => {
+        const c = os.openCursor();
+        c.onerror = () => rej(c.error);
+        c.onsuccess = () => {
+          const cur = c.result;
+          if (!cur || rows.length >= limit) return res();
+          rows.push(`  ${show(cur.key, 80)}: ${show(cur.value, 400)}`);
+          cur.continue();
+        };
+      });
+      const keyed = os.keyPath != null ? `key path ${JSON.stringify(os.keyPath)}` : "keys given with each record";
+      return { text: `“${store}” in “${dbName}”: ${total} record${total === 1 ? "" : "s"}, ${keyed}${rows.length < total ? `. The first ${rows.length}` : ""}:\n${rows.join("\n") || "  (empty)"}` };
+    } finally {
+      db.close();
+    }
+  }
+
+  async function storageSet({ area, key, value, remove, db: dbName, store }) {
+    if (area === "local" || area === "session") {
+      if (key == null) throw new Error("Pass key.");
+      const st = webStore(area);
+      if (remove) st.removeItem(key);
+      else st.setItem(key, String(value));
+      const note = `${remove ? "Deleted" : "Set"} “${key}” in ${area} storage`;
+      setActivity(note);
+      return { note };
+    }
+    if (area !== "indexeddb") throw new Error("Pass area: local, session or indexeddb.");
+    if (!dbName) throw new Error("Pass db and store.");
+    const db = await openDb(dbName);
+    try {
+      const os = storeOf(db, store, "readwrite");
+      let note;
+      if (remove) {
+        if (key == null) throw new Error("Pass the key of the record to delete.");
+        await idb(os.delete(idbKey(key)));
+        note = `Deleted ${show(idbKey(key), 60)} from “${store}” in “${dbName}”`;
+      } else {
+        const v = idbKey(value);
+        if (os.keyPath == null && !os.autoIncrement && key == null) throw new Error(`“${store}” takes a key with each record. Pass key.`);
+        const k = await idb(os.keyPath == null && key != null ? os.put(v, idbKey(key)) : os.put(v));
+        note = `Saved a record under ${show(k, 60)} in “${store}” in “${dbName}”`;
+      }
+      setActivity(note);
+      return { note };
+    } finally {
+      db.close();
+    }
+  }
+
+  const handlers = { snapshot, readText, tables, locate, focusFor, click, hover, type, fill, select, press, scroll, waitFor, uploadTarget, uploadDone, uploadHints, dragPoints, dragDone, listMedia, mediaRead, videoFrame, risk, find, clickAt, pointAt, viewport, hideValue, storage, storageSet };
 
   api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.agents) agents = msg.agents;

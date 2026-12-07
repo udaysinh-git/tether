@@ -1,6 +1,6 @@
 # Tether privacy policy
 
-Last updated: 17 November 2026
+Last updated: 7 December 2026
 
 Tether is a browser extension and a local program made by Udaysinh Sapate at Kuro Labs. This policy covers both.
 
@@ -14,6 +14,7 @@ Nothing. Tether has no server, no analytics and no telemetry, and the developer 
 - It sends that content to the Tether program running on your own computer, at 127.0.0.1, which never accepts connections from other machines.
 - The program passes it to the AI agent you run, such as Claude Code or Codex, when that agent asks.
 - Settings, your pairing key, saved styles and scripts, recordings and watchers are stored on your computer, in the browser's extension storage and in the `.tether` folder in your home directory.
+- Secrets you save (a password or key an agent can type by name) stay in the browser's extension storage, unencrypted. Their values are not sent to the Tether program or to your agent.
 
 ## Your AI agent
 

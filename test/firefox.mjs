@@ -553,6 +553,18 @@ try {
     await driver.switchTo().window(pageHandle);
   }
 
+  // ---- secrets: typed by name, and shown as dots here too
+  {
+    await msg({ type: "saveSecret", name: "fx-token", value: "fx-s3cret-77", site: "127.0.0.1" });
+    const snap = (await call("snapshot", { tab: handle })).text;
+    t = await call("type", { tab: handle, ref: snap.match(/textbox "Name" \[(e\d+)\]/)?.[1], secret: "fx-token" });
+    await wait(300);
+    const shown = await onPage(`const el = document.getElementById("name"); return [el.value, getComputedStyle(el).getPropertyValue("-webkit-text-security"), el.type].join("|");`);
+    ok(!t.r.isError && !t.text.includes("fx-s3cret-77") && /\[secret fx-token\]/.test(t.text) && shown.startsWith("fx-s3cret-77|"), "a secret is typed by name and the page comes back without its value");
+    ok(/\|disc\|/.test(shown) || shown.endsWith("|password"), `the field shows dots in Firefox (${shown.replace("fx-s3cret-77", "value")})`);
+    await msg({ type: "deleteSecret", name: "fx-token" });
+  }
+
   // ---- stopping
   await msg({ type: "unshare", tabId });
   await wait(400);

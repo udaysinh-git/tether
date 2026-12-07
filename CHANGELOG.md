@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (not released yet)
+## 0.7.0 (2026-12-07)
 
 - Fixed: `wait_for` failed with "the message channel closed before a response was received" when the page navigated while it waited. It now waits for the new page and keeps waiting with the time that is left, and says the page changed. `snapshot`, `read_text` and the element search behind flows read the new page instead of failing. Other calls caught by a navigation say so in plain words.
 - Pop-up dialogs. Every alert, confirm box, prompt and "Leave site?" box an agent's action opens is reported in its result. Alerts get OK. In Chrome and Edge a confirm box or prompt stays open for the new `answer_dialog` tool, and other calls on the tab say a dialog is open instead of hanging (a click that opened one used to freeze the action). In Firefox, and in Chromium with Real input off, a hook in the page answers Cancel during the action, and the agent repeats the action with `dialog: "accept"` and `dialog_text` to answer OK. A confirm box about deleting, paying or sending is accepted only if the user allowed the click that opened it, bypass mode is on or the site never asks. `run_js` code that opens a dialog is handled the same way, and in Firefox a dialog the next page opens while loading (a form posts and the page says "Saved") is reported with the action that led there. Dialogs outside an agent's action are left to the user. In Firefox, and in Chromium with Real input off, calls on a tab showing one fail at once and quote it instead of timing out, and `wait_for_user` returns when the user closes it.
@@ -16,7 +16,24 @@
 - Fixed: `click_at` could land about 20 px too high just after Real input attached. The browser's "started debugging" bar makes the page shorter about half a second later, and a screenshot from before it was paired with the page size from after. A screenshot whose shape doesn't match the page size is now taken again.
 - Fixed: in Firefox, `run_js` and other actions waited for a slow page to finish loading before the dialog hook was armed (18 s on a test page). It is armed at once.
 - Flows have a `pdf` step, and `dialog` on click and press steps.
-- Agents start with 25 tools, out of 62.
+- Bypass mode has a **Skip approvals** switch under it in the popup. It stops the questions before risky actions, uploads and risky confirm boxes, and the prompts for the agent's own window and your current tab; a site set to ask before every action still asks. It is off at first and is remembered.
+- **Don't bring tabs to the front** in settings opens the agent's tabs and window in the background and sends a notification when it needs you, with or without bypass mode.
+- Changed: bypass mode alone no longer skips the question before an upload or a risky confirm box. Turn on **Skip approvals** for that.
+- **Sites agents can't use** in settings: a list of sites that stay closed in bypass mode and with Skip approvals on. Their tabs are never listed or shared, agents can't open, navigate to, fetch or download from them, their frames are left out of the outline, and a shared tab that lands on one leaves the session. The popup has **Keep agents off this site**.
+- Secrets. Save a password or key in settings under a name, for one site; `type` and `fill_form` take `secret` with that name and Tether types the value, which never reaches the host or the agent. The field shows dots afterwards, a secret is only typed on its own site, and every result has the value replaced by `[secret name]`. A script the agent runs on the page can still read the field. A flow's `type` step takes `secret` too, so a saved login holds the name and not the password.
+- `read_text` and `extract_table` take `tabs` to read up to 12 pages in one call.
+- `storage` (devtools group) reads and changes localStorage, sessionStorage and IndexedDB, in Firefox too.
+- `screenshot` with `devices` returns the page at several device sizes in one call, and `full_page` the whole page (Chrome and Edge with Real input).
+- Fixed: an agent could end a pause you set by calling `wait_for_user` with a message and a short timeout. Your pause now stays until you resume.
+- Fixed: a pause was forgotten when the extension's background script restarted, so the page still said Paused while agents could act again.
+- Fixed: `end_session` with a tab also closed every window the agent had opened, and with a window id it closed any window, the agent's or not. It now closes only windows `start_session` opened.
+- Fixed: two debugger attaches at once on a new tab could leave the debugger on it while Tether treated it as off, so clicks fell back to page events and the "started debugging" bar stayed after you stopped sharing.
+- Fixed: **Stop everything** left the agent's window as its own, so a tab opened in it afterwards was shared again.
+- Sharing, bypass mode, settings, secrets and the blocklist can only be changed from Tether's own pages. A page's content script can still answer its own question, pause or stop its own tab.
+- Sharing follows a tab the browser swaps for a new one (a discarded tab coming back).
+- Fixed: a tab opened by a tab that had joined through bypass mode stayed shared after bypass mode was turned off.
+- Fixed: what a tab was emulating was forgotten when the background script restarted. It is set up again, and the popup shows it.
+- Agents start with 25 tools, out of 63.
 
 ## 0.6.0 (2026-11-27)
 

@@ -221,12 +221,12 @@ try {
   const hooks = await tab.evaluate(() => HTMLInputElement.prototype.click.toString().includes("native code"));
   ok(hooks, "the page's input.click is its own again");
 
-  // ---- bypass mode: no question even on a new site
+  // ---- bypass mode with Skip approvals: no question even on a new site
   await sw.evaluate((h) => setUploadsAllowed(h, false), siteHost);
-  await sw.evaluate(() => setBypass(true));
+  await sw.evaluate(async () => { await setBypass(true); await setBypassOptions({ skipAsk: true }); });
   t = await call("upload_file", { ref: ref('file input "Resume"'), paths: [notes] });
-  ok(!t.r.isError && (await got("resume")).startsWith("notes.txt:5"), "bypass mode uploads without asking");
-  await sw.evaluate(() => setBypass(false));
+  ok(!t.r.isError && (await got("resume")).startsWith("notes.txt:5"), "bypass mode with Skip approvals uploads without asking");
+  await sw.evaluate(async () => { await setBypassOptions({ skipAsk: false }); await setBypass(false); });
 
   // ---- downloads by id
   const dl = await sw.evaluate(({ p }) => { downloads.set(9901, { id: 9901, filename: p, state: "complete", started: Date.now() }); return 9901; }, { p: cv });
