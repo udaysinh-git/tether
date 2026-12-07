@@ -81,6 +81,23 @@ tether setup
 
 Open a page, click the Tether icon and choose **Share this tab**, or just ask your agent to do something in the browser and approve its request.
 
+### Letting your agent set it up
+
+Paste this into Claude Code, Codex, Cursor or any agent with a terminal. The [site](https://tether.udaysinh.me/#setup) has a button that copies it.
+
+````text
+Set up Tether on this computer. Tether (https://tether.udaysinh.me) is an MCP server and browser extension that lets you work in my real browser, on the tabs I share.
+
+1. Run `node --version`. Tether needs Node 20 or newer. If Node is missing or older, stop and tell me.
+2. Run `npm install -g tether-browser`.
+3. Run `tether setup`. It adds Tether to the agents it finds (Claude Code, Codex, Cursor, OpenCode), links its skill and registers the browser bridge. If you are another MCP client, run `tether setup --print` and add the stdio server it shows to your own config.
+4. Ask me which browser I use, give me the matching link and wait until I say the extension is added:
+   Chrome, Brave, Edge: https://chromewebstore.google.com/detail/tether/bdkhlojbkkldeehiolelnmnpaanjdncc
+   Firefox, Zen: https://addons.mozilla.org/firefox/addon/tether/
+5. Run `tether doctor` and fix what it reports.
+6. Tell me to restart you so the Tether tools load, then to ask you for something in the browser.
+````
+
 ### Setting an agent up by hand
 
 `tether setup --print` shows the config for every agent without writing anything. Use it for another MCP client, for a project-level config, or if you'd rather paste it yourself. It uses full paths, which works everywhere, including Windows. For Claude Code it looks like:
