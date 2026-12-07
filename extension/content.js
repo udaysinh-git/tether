@@ -1980,9 +1980,11 @@
         .hl.hold { opacity: 1; box-shadow: 0 0 0 2px #d4af37, 0 0 0 6px rgb(212 175 55 / .22); transition: opacity .2s; }
         .pill.ask button.deny { background: #2d2d2d; }
         .pill.confirm .btns { flex-direction: row-reverse; align-self: center; }
-        .pill.confirm .in { max-width: 440px; }
+        .pill.confirm .in { max-width: min(440px, calc(100vw - 24px)); flex-wrap: wrap; justify-content: flex-end; }
+        /* Three buttons (Deny, Always here, Allow) need more room than two. */
+        .pill.confirm.three .in { max-width: min(580px, calc(100vw - 24px)); }
         .pill.ask .t { white-space: normal; text-wrap: pretty; }
-        .pill.confirm .lines { flex: 1 1 auto; min-width: 250px; }
+        .pill.confirm .lines { flex: 1 1 250px; min-width: min(250px, 100%); }
         .pill.ask .why { color: #a9a6a0; }
         .cur { position: fixed; left: 0; top: 0; pointer-events: none; opacity: 0; z-index: 2; will-change: transform; transition: opacity .2s; }
         .cur.on { opacity: 1; }
@@ -2076,6 +2078,7 @@
     pill.setAttribute("role", asking ? "alertdialog" : "status");
     act.hidden = !shared || (mode === "read" && !paused && !asking);
     pillRoot.querySelector("button.always").hidden = !(asking && confirm.kind === "upload");
+    pill.classList.toggle("three", asking && confirm.kind === "upload");
     stop.textContent = asking ? "Deny" : "Stop";
     stop.title = asking ? "Don't let the agent do this" : "Stop sharing and recording this tab";
     stop.classList.toggle("deny", asking);

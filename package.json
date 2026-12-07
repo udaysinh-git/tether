@@ -1,6 +1,6 @@
 {
   "name": "tether-browser",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "mcpName": "io.github.udaysinh-git/tether",
   "description": "Browser MCP server and extension: Claude Code, Codex, Cursor, OpenCode and any MCP agent use the tabs you share in Chrome or Firefox, signed in as you.",
   "main": "host/cli.js",

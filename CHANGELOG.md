@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 (2026-12-07)
+
+- Fixed: the question before an upload was too narrow for its three buttons, so Allow hung outside the box. It is wider now, and on a narrow window the buttons go under the text.
+
 ## 0.7.0 (2026-12-07)
 
 - Fixed: `wait_for` failed with "the message channel closed before a response was received" when the page navigated while it waited. It now waits for the new page and keeps waiting with the time that is left, and says the page changed. `snapshot`, `read_text` and the element search behind flows read the new page instead of failing. Other calls caught by a navigation say so in plain words.
