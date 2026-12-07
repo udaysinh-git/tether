@@ -78,10 +78,11 @@ AMO summary (250 characters max):
 | `storage`, `unlimitedStorage` | Keeps settings, the pairing key, saved styles and scripts, and recordings until they reach the local program. |
 | `userScripts` | Runs the userscripts the user saved, on the sites they match. |
 | `downloads` | Tells the agent where a file it downloaded on a shared site was saved. |
-| `notifications` | Shows watcher alerts the user set up. |
+| `notifications` | Shows alerts from watchers the user set up. If the user turned on "Don't bring tabs to the front", it also tells them when their agent is waiting for them, and clicking the notification opens that tab. |
 | `alarms` | Reconnects to the local program after the browser suspends the extension, and runs scheduled watchers. |
 | `offscreen` | Plays short alert sounds, such as when an agent asks for the user's help, which a service worker cannot do. |
 | `nativeMessaging` | Connects the extension to the Tether program the user installed on their own computer, through the native messaging host that `tether setup` registers. It replaces copying a pairing key into the extension, and the extension talks to no other native program. |
+| `tabGroups` (optional) | Requested only when the user clicks "Name groups after the agent" in settings. Tabs the agent opens go in a tab group of their own; this lets Tether give that group the agent's name and a colour. It is not used to read or change the user's other tab groups. |
 
 Remote code: **No.** All code ships in the package. Scripts the agent runs come from the user's own local program on their machine, at the user's request, and only in tabs the user shared.
 
